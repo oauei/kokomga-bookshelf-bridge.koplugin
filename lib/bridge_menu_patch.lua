@@ -285,7 +285,10 @@ function M.patchKokomgaMenu(profiles_mod)
                     end
                     found = true
                 end
-            elseif section.text == "Options" or section.text == _("Options") or (section.text and section.text:find("Option")) then
+            elseif section.text == "Sync & Reading" or section.text == _("Sync & Reading")
+                or section.text == "Options" or section.text == _("Options")
+                or (type(section.text) == "string" and section.text:find("Option"))
+            then
                 if section.sub_item_table_func and not section._bridge_options_patched then
                     section._bridge_options_patched = true
                     local orig_sub_opt = section.sub_item_table_func
