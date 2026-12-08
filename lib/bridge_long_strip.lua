@@ -72,7 +72,7 @@ local function isTextPdf(document)
     return false
 end
 
-local function hasWebtoonKomgaMetadata(document, filepath)
+local function hasWebtoonKomgaMetadata(document, _filepath)
     if document and type(document.info) == "table" then
         if document.info.readingDirection == "WEBTOON" then
             return true

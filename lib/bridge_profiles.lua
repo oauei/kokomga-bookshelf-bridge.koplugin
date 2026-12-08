@@ -181,7 +181,7 @@ function M.findServers()
     return matched, all_servers
 end
 
-function M.switchServerAddress(new_base_url, profile_name)
+function M.switchServerAddress(new_base_url, _profile_name)
     new_base_url = M.normalizeBaseUrl(new_base_url)
     if new_base_url == "" then return false end
 
@@ -567,7 +567,7 @@ function M.showNetworkProfilesDialog(on_complete)
     local buttons = {}
     local dialog = nil
 
-    for p_idx, p in ipairs(profiles) do
+    for _p_idx, p in ipairs(profiles) do
         local label = (p.active and "✓ " or "") .. p.name .. "\n" .. p.base_url
         local target_url = p.base_url
         local target_name = p.name

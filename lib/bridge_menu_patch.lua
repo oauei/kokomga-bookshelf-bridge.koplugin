@@ -209,7 +209,7 @@ function M.patchKokomgaMenu(profiles_mod)
         end
 
         local found = false
-        for sec_idx, section in ipairs(menu) do
+        for _sec_idx, section in ipairs(menu) do
             if section.text == "Server Setup" or section.text == _("Server Setup") or (section.text and section.text:find("Setup")) then
                 if section.sub_item_table_func and not section._bridge_setup_patched then
                     section._bridge_setup_patched = true
@@ -247,10 +247,10 @@ function M.patchKokomgaMenu(profiles_mod)
                                         UIManager:show(Notification:new{ text = _("Offline sync queue is empty.") })
                                         return
                                     end
-                                    local ok_h, Health = pcall(require, "lib/bridge_health")
-                                    local reachable, reason = true, nil
-                                    if ok_h and Health and Health.isServerReachable then
-                                        reachable, reason = Health.isServerReachable()
+                                    local ok_h, health_mod = pcall(require, "lib/bridge_health")
+                                    local reachable = true
+                                    if ok_h and health_mod and health_mod.isServerReachable then
+                                        reachable = health_mod.isServerReachable()
                                     end
                                     if not reachable then
                                         UIManager:show(Notification:new{ text = _("Server unreachable. Actions will sync automatically when reconnected.") })
@@ -421,7 +421,7 @@ end
 -- 3. Enhance Komga Shelf Source with Library Selection
 -- ---------------------------------------------------------------------------
 
-function M.enhanceKomgaShelfSource(profiles_mod)
+function M.enhanceKomgaShelfSource(_profiles_mod)
     local ok_s, Sources = pcall(require, "lib/bookshelf_sources")
     if not (ok_s and Sources and Sources.get) then return end
 
@@ -951,8 +951,8 @@ local function hookOnReaderReady(proto)
         end
 
         local function deferredFlushCheck()
-            local ok_h, Health = pcall(require, "lib/bridge_health")
-            if not isLifecycleCooldown() and not isNetworkOffline() and ok_h and Health and Health.isServerReachable and Health.isServerReachable() then
+            local ok_h, health_mod = pcall(require, "lib/bridge_health")
+            if not isLifecycleCooldown() and not isNetworkOffline() and ok_h and health_mod and health_mod.isServerReachable and health_mod.isServerReachable() then
                 local ok_sq, SyncQueue = pcall(require, "lib/bridge_sync_queue")
                 if ok_sq and SyncQueue and SyncQueue.hasPending and SyncQueue.hasPending() then
                     pcall(SyncQueue.flush, self_k.api)
@@ -1100,7 +1100,6 @@ local function patchSyncTarget(sync_target)
     if sync_target._bridge_anr_patched then return end
     sync_target._bridge_anr_patched = true
 
-    local Health = require("lib/bridge_health")
     local _ = require("gettext")
 
     -- 1. promptNextChapter
@@ -1234,14 +1233,13 @@ local function patchSyncTarget(sync_target)
     if sync_target.downloadBook then
         local orig_dl_book = sync_target.downloadBook
         sync_target.downloadBook = function(self_s, book, series_title, on_success_callback, on_failure_callback)
-            local reachable, reason = Health.isServerReachable()
+            local reachable = Health.isServerReachable()
             if not reachable then
                 if self_s.plugin and self_s.plugin.notify then
                     self_s.plugin:notify(_("Komga server is unreachable. Cannot download book."), "error")
                 end
                 if on_failure_callback then
-                    local ok_ui, UIManager = pcall(require, "ui/uimanager")
-                    if ok_ui and UIManager and UIManager.nextTick then
+                    if UIManager and UIManager.nextTick then
                         UIManager:nextTick(function()
                             on_failure_callback("Komga server unreachable")
                         end)
@@ -1537,7 +1535,7 @@ end
             local SyncQueue = require("lib/bridge_sync_queue")
             local is_offline = isNetworkOffline()
             local lifecycle_busy = isLifecycleCooldown()
-            local reachable, reason = Health.isServerReachable()
+            local reachable = Health.isServerReachable()
             local cb_active = (self_s.isCircuitBreakerActive and self_s:isCircuitBreakerActive())
 
             if lifecycle_busy or is_offline or not reachable or cb_active then
@@ -1576,7 +1574,7 @@ end
             local SyncQueue = require("lib/bridge_sync_queue")
             local is_offline = isNetworkOffline()
             local lifecycle_busy = isLifecycleCooldown()
-            local reachable, reason = Health.isServerReachable()
+            local reachable = Health.isServerReachable()
             local cb_active = (self_s.isCircuitBreakerActive and self_s:isCircuitBreakerActive())
 
             if lifecycle_busy or is_offline or not reachable or cb_active then

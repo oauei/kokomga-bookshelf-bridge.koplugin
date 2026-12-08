@@ -9,5 +9,6 @@ read_globals = {
 unused_args = true
 ignore = {
     "212/_.*",
+    "212/self",
     "213/_.*",
 }
