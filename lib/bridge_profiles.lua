@@ -567,7 +567,7 @@ function M.showNetworkProfilesDialog(on_complete)
     local buttons = {}
     local dialog = nil
 
-    for _p_idx, p in ipairs(profiles) do
+    for _, p in ipairs(profiles) do
         local label = (p.active and "✓ " or "") .. p.name .. "\n" .. p.base_url
         local target_url = p.base_url
         local target_name = p.name
