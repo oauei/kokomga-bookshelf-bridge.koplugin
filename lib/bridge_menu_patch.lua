@@ -209,7 +209,8 @@ function M.patchKokomgaMenu(profiles_mod)
         end
 
         local found = false
-        for _, section in ipairs(menu) do
+        for i = 1, #menu do
+            local section = menu[i]
             if section.text == "Server Setup" or section.text == _("Server Setup") or (section.text and section.text:find("Setup")) then
                 if section.sub_item_table_func and not section._bridge_setup_patched then
                     section._bridge_setup_patched = true

@@ -93,7 +93,8 @@ function M.getProfiles()
 
     local curr_url = komga and komga.settings and M.normalizeBaseUrl(komga.settings.server_url) or ""
     local has_active = false
-    for _, p in ipairs(profiles) do
+    for i = 1, #profiles do
+        local p = profiles[i]
         if curr_url ~= "" and p.base_url == curr_url then
             p.active = true
             has_active = true
@@ -145,7 +146,8 @@ function M.getAllKomgaServerKeys()
         addKey(komga.settings.server_url)
     end
     local profiles = M.getProfiles()
-    for _, p in ipairs(profiles) do
+    for i = 1, #profiles do
+        local p = profiles[i]
         if p.base_url then addKey(p.base_url) end
     end
     return keys
@@ -275,7 +277,8 @@ function M.switchServerAddress(new_base_url, _profile_name)
 
     -- 4. Mark active profile in profiles list and invalidate bridge caches
     local profiles = M.getProfiles()
-    for _, p in ipairs(profiles) do
+    for i = 1, #profiles do
+        local p = profiles[i]
         p.active = (p.base_url == new_base_url)
     end
     M.saveProfiles(profiles)
@@ -567,7 +570,8 @@ function M.showNetworkProfilesDialog(on_complete)
     local buttons = {}
     local dialog = nil
 
-    for _, p in ipairs(profiles) do
+    for i = 1, #profiles do
+        local p = profiles[i]
         local label = (p.active and "✓ " or "") .. p.name .. "\n" .. p.base_url
         local target_url = p.base_url
         local target_name = p.name
