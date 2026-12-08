@@ -358,7 +358,7 @@ function M.isServerFurther(server_book, queued_item)
     return false, "queue is further"
 end
 
-local function buildApiRequestOpts(api, path, method, body_table)
+local function buildApiRequestOpts(api, path, method, body_table, extra_headers)
     local base_url = api and api.base_url
     if not base_url or base_url == "" then
         local ok_h, Health = pcall(require, "lib/bridge_health")
@@ -385,6 +385,17 @@ local function buildApiRequestOpts(api, path, method, body_table)
             for k, v in pairs(extra) do
                 if not headers[k] then headers[k] = v end
             end
+        end
+    end
+    if type(extra_headers) == "table" then
+        for k, v in pairs(extra_headers) do
+            local lk = tostring(k):lower()
+            for hk in pairs(headers) do
+                if tostring(hk):lower() == lk and hk ~= k then
+                    headers[hk] = nil
+                end
+            end
+            headers[k] = v
         end
     end
 
@@ -614,7 +625,12 @@ function M.flush(api, on_complete)
                 ))
                 scheduleNext()
             else
-                if isPermanentClientError(http_code) or (http_code == nil and not isTransientOrUnreachable(err, is_unreachable, http_code)) then
+                if tonumber(http_code) == 409 then
+                    logger.info(string.format("[Bridge SyncQueue] Server progression is newer (HTTP 409) for book %s; pruning queued update", tostring(book_id)))
+                    M.removeIfUnchanged(book_id, item, true)
+                    pruned_cnt = pruned_cnt + 1
+                    scheduleNext()
+                elseif isPermanentClientError(http_code) or (http_code == nil and not isTransientOrUnreachable(err, is_unreachable, http_code)) then
                     logger.warn(string.format("[Bridge SyncQueue] Dropping book %s from queue after permanent client error: %s", tostring(book_id), tostring(err)))
                     M.removeIfUnchanged(book_id, item, true)
                     pruned_cnt = pruned_cnt + 1
@@ -632,6 +648,98 @@ function M.flush(api, on_complete)
         end
 
         local function performPush(server_book)
+            local use_r2 = (item.action ~= "delete")
+                and ok_rs and ReflowSync
+                and ReflowSync.needsR2Progression
+                and ReflowSync.needsR2Progression(server_book, item.filepath, book_id, item.completed == true)
+
+            if use_r2 then
+                local function sendR2Progression(positions_data)
+                    local r2_payload = ReflowSync.buildR2ProgressionPayload({
+                        book_id = book_id,
+                        positions = positions_data,
+                        current_page = item.page,
+                        total_pages = item.total_pages,
+                        percent_finished = item.percent,
+                        timestamp = item.timestamp,
+                    })
+                    if not r2_payload then
+                        handlePushResult(false, "Unable to build R2 progression payload", false, 400)
+                        return
+                    end
+                    if use_async_http then
+                        local put_opts = buildApiRequestOpts(api, "/api/v1/books/" .. tostring(book_id) .. "/progression", "PUT", r2_payload)
+                        if put_opts then
+                            AsyncHttp.requestAsync(put_opts, function(ok, code, _, err_msg)
+                                local ok_cb, cb_err = pcall(function()
+                                    local num_code = tonumber(code) or 0
+                                    handlePushResult(ok, err_msg, num_code == 0, num_code)
+                                end)
+                                if not ok_cb then
+                                    logger.warn("[Bridge SyncQueue] Async R2 PUT callback error: " .. tostring(cb_err))
+                                    scheduleNext()
+                                end
+                            end)
+                            return
+                        end
+                    end
+                    local success, err, is_unreachable = api:request("/api/v1/books/" .. tostring(book_id) .. "/progression", "PUT", r2_payload, { timeout = 3, total_timeout = 5 })
+                    handlePushResult(success, err, is_unreachable, nil)
+                end
+
+                local cached_pos = ReflowSync.getCachedPositions(book_id)
+                if cached_pos then
+                    sendR2Progression(cached_pos)
+                    return
+                end
+
+                local pos_headers = { Accept = ReflowSync.R2_POSITIONS_ACCEPT or "application/vnd.readium.position-list+json" }
+                if use_async_http then
+                    local pos_opts = buildApiRequestOpts(api, "/api/v1/books/" .. tostring(book_id) .. "/positions", "GET", nil, pos_headers)
+                    if pos_opts then
+                        AsyncHttp.requestAsync(pos_opts, function(ok, code, resp_body, err_msg)
+                            local ok_cb, cb_err = pcall(function()
+                                local num_code = tonumber(code) or 0
+                                if not ok then
+                                    handlePushResult(false, err_msg, num_code == 0, num_code)
+                                    return
+                                end
+                                local ok_j, json = pcall(require, "json")
+                                local decoded = nil
+                                if ok_j and json and json.decode and resp_body and resp_body ~= "" then
+                                    local ok_d, tbl = pcall(json.decode, resp_body)
+                                    if ok_d and type(tbl) == "table" then
+                                        decoded = tbl
+                                    end
+                                end
+                                local cached = decoded and ReflowSync.cachePositions(book_id, decoded) or nil
+                                if not cached then
+                                    handlePushResult(false, "Malformed R2 positions response", true, 0)
+                                    return
+                                end
+                                sendR2Progression(cached)
+                            end)
+                            if not ok_cb then
+                                logger.warn("[Bridge SyncQueue] Async R2 positions callback error: " .. tostring(cb_err))
+                                scheduleNext()
+                            end
+                        end)
+                        return
+                    end
+                end
+
+                local pos_res, pos_err, pos_unreach = api:request("/api/v1/books/" .. tostring(book_id) .. "/positions", "GET", nil, { timeout = 3, total_timeout = 5, headers = pos_headers })
+                if pos_res and type(pos_res) == "table" then
+                    local cached = ReflowSync.cachePositions(book_id, pos_res)
+                    if cached then
+                        sendR2Progression(cached)
+                        return
+                    end
+                end
+                handlePushResult(false, pos_err or "Failed to fetch R2 positions", pos_unreach, nil)
+                return
+            end
+
             local payload
             if item.action ~= "delete" then
                 if ok_rs and ReflowSync and ReflowSync.buildPatchPayload then

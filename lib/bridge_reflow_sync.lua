@@ -9,6 +9,9 @@
 
 local M = {
     _pages_count_cache = {},
+    _positions_cache = {},
+    _divina_compat_cache = {},
+    R2_POSITIONS_ACCEPT = "application/vnd.readium.position-list+json",
 }
 
 local REFLOWABLE_EXTENSIONS = {
@@ -92,15 +95,96 @@ function M.cachePagesCount(book_id, pages_count)
     return nil
 end
 
+function M.extractDivinaCompatible(server_book)
+    if type(server_book) ~= "table" then return nil end
+    local media = type(server_book.media) == "table" and server_book.media or nil
+    if media and type(media.epubDivinaCompatible) == "boolean" then
+        return media.epubDivinaCompatible
+    end
+    if type(server_book.epubDivinaCompatible) == "boolean" then
+        return server_book.epubDivinaCompatible
+    end
+    return nil
+end
+
+function M.isEpubBook(server_book, filepath)
+    if type(filepath) == "string" and filepath:lower():match("%.epub$") then
+        return true
+    end
+    if type(server_book) == "table" then
+        local media = type(server_book.media) == "table" and server_book.media or nil
+        if media then
+            if type(media.mediaProfile) == "string" and media.mediaProfile:upper() == "EPUB" then
+                return true
+            end
+            if type(media.mediaType) == "string" and media.mediaType:lower() == "application/epub+zip" then
+                return true
+            end
+        end
+        if type(server_book.url) == "string" and server_book.url:lower():match("%.epub$") then
+            return true
+        end
+    end
+    return false
+end
+
+function M.needsR2Progression(server_book, filepath, book_id, completed)
+    if completed == true then
+        return false
+    end
+    if not M.isEpubBook(server_book, filepath) then
+        return false
+    end
+    local divina = M.extractDivinaCompatible(server_book)
+    if divina == nil and book_id then
+        local id = normalizeBookId(book_id)
+        if id then
+            divina = M._divina_compat_cache[id]
+        end
+    end
+    if divina == true then
+        return false
+    end
+    return true
+end
+
 function M.cacheFromBook(server_book)
     if type(server_book) ~= "table" then return nil end
     local id = normalizeBookId(server_book.id)
+    local divina = M.extractDivinaCompatible(server_book)
+    if id and divina ~= nil then
+        M._divina_compat_cache[id] = divina
+    end
     local pc = M.extractPagesCount(server_book)
     if id and pc then
         M._pages_count_cache[id] = pc
         return pc
     end
     return nil
+end
+
+function M.cachePositions(book_id, positions_resp)
+    local id = normalizeBookId(book_id)
+    if not id or type(positions_resp) ~= "table" then return nil end
+    local list = positions_resp.positions
+    if type(list) ~= "table" or #list == 0 then return nil end
+    local total = tonumber(positions_resp.total)
+    total = (isFiniteNumber(total) and total >= 1) and math.floor(total) or #list
+    local entry = {
+        total = total,
+        positions = list,
+    }
+    M._positions_cache[id] = entry
+    if not M._pages_count_cache[id] then
+        M._pages_count_cache[id] = total
+    end
+    return entry
+end
+
+function M.getCachedPositions(book_id)
+    local id = normalizeBookId(book_id)
+    if not id then return nil end
+    return M._positions_cache[id]
 end
 
 local function lookupBookshelfCachePagesCount(book_id)
@@ -149,6 +233,96 @@ end
 
 function M.clearCache()
     M._pages_count_cache = {}
+    M._positions_cache = {}
+    M._divina_compat_cache = {}
+end
+
+function M.formatUtcTimestamp(ts)
+    local n = tonumber(ts)
+    if isFiniteNumber(n) and n > 0 then
+        return os.date("!%Y-%m-%dT%H:%M:%SZ", math.floor(n))
+    end
+    return os.date("!%Y-%m-%dT%H:%M:%SZ")
+end
+
+function M.selectLocatorForPercent(positions_data, percent)
+    local list = type(positions_data) == "table" and (positions_data.positions or positions_data) or nil
+    if type(list) ~= "table" or #list == 0 then
+        return nil, nil
+    end
+    local n = #list
+    local pct = tonumber(percent)
+    if not isFiniteNumber(pct) then pct = 0 end
+    if pct < 0 then pct = 0 end
+    if pct > 1 then pct = 1 end
+
+    local idx = math.floor(pct * n + 0.5)
+    if idx < 1 then idx = 1 end
+    -- Never select the final position while not completed, or Komga may mark the book finished
+    if n > 1 and idx >= n then idx = n - 1 end
+
+    local src = list[idx]
+    if type(src) ~= "table" or type(src.href) ~= "string" or src.href == "" then
+        return nil, nil
+    end
+
+    local src_loc = type(src.locations) == "table" and src.locations or {}
+    local prog = tonumber(src_loc.progression)
+    if not isFiniteNumber(prog) then prog = 0 end
+    local tot_prog = tonumber(src_loc.totalProgression)
+    if not isFiniteNumber(tot_prog) then
+        tot_prog = (n > 1) and ((idx - 1) / n) or 0
+    end
+    local pos = tonumber(src_loc.position)
+    if isFiniteNumber(pos) and pos >= 1 then
+        pos = math.floor(pos)
+    else
+        pos = idx
+    end
+
+    local loc_copy = {
+        progression = prog,
+        position = pos,
+        totalProgression = tot_prog,
+    }
+    if type(src_loc.fragments) == "table" and #src_loc.fragments > 0 then
+        loc_copy.fragments = src_loc.fragments
+    end
+
+    local locator = {
+        href = src.href,
+        type = (type(src.type) == "string" and src.type ~= "") and src.type or "application/xhtml+xml",
+        locations = loc_copy,
+    }
+    if type(src.title) == "string" and src.title ~= "" then
+        locator.title = src.title
+    end
+    return locator, idx
+end
+
+function M.buildR2ProgressionPayload(opts)
+    opts = opts or {}
+    local positions = opts.positions
+    if not positions and opts.book_id then
+        positions = M.getCachedPositions(opts.book_id)
+    end
+    if not positions then
+        return nil, nil
+    end
+    local pct = M.computePercent(opts.current_page, opts.total_pages, opts.percent_finished)
+    local locator, idx = M.selectLocatorForPercent(positions, pct)
+    if not locator then
+        return nil, nil
+    end
+    local payload = {
+        modified = M.formatUtcTimestamp(opts.timestamp),
+        device = {
+            id = opts.device_id or "koreader",
+            name = opts.device_name or "KOReader",
+        },
+        locator = locator,
+    }
+    return payload, idx
 end
 
 function M.computePercent(current_page, total_pages, percent_finished)

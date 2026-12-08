@@ -1397,28 +1397,89 @@ local function dispatchAsyncProgressPush(self_s, book_id, current_page, total_pa
             end)
         end
 
+        local function sendR2Progression(positions_data)
+            local r2_payload = ReflowSync and ReflowSync.buildR2ProgressionPayload and ReflowSync.buildR2ProgressionPayload({
+                book_id = valid_id,
+                positions = positions_data,
+                current_page = current_page,
+                total_pages = total_pages,
+                percent_finished = percent_finished,
+            })
+            if not r2_payload then return false end
+            local req_opts = SyncQueue.buildApiRequestOpts(
+                api,
+                "/api/v1/books/" .. valid_id .. "/progression",
+                "PUT",
+                r2_payload
+            )
+            if not req_opts then return false end
+            return AsyncHttp.requestAsync(req_opts, function(ok, code, _, err_msg)
+                if ok then
+                    Health.reportSuccess()
+                    if SyncQueue.hasPending() then
+                        SyncQueue.flush(api)
+                    end
+                elseif tonumber(code) == 409 then
+                    Health.reportSuccess()
+                    logger.info(string.format("[Bridge] Server progression is newer (HTTP 409) for %s; skipping re-enqueue", tostring(valid_id)))
+                else
+                    enqueueFallback(code, err_msg)
+                end
+            end)
+        end
+
         if reflow and not completed and ReflowSync then
-            local cached_kp = ReflowSync.getCachedPagesCount(valid_id)
-            if cached_kp then
-                if sendPatch(cached_kp, nil) then
-                    return true
+            if ReflowSync.needsR2Progression and ReflowSync.needsR2Progression(nil, filepath, valid_id, completed) then
+                local cached_pos = ReflowSync.getCachedPositions(valid_id)
+                if cached_pos then
+                    if sendR2Progression(cached_pos) then
+                        return true
+                    end
+                else
+                    local pos_headers = { Accept = ReflowSync.R2_POSITIONS_ACCEPT or "application/vnd.readium.position-list+json" }
+                    local pos_opts = SyncQueue.buildApiRequestOpts(api, "/api/v1/books/" .. valid_id .. "/positions", "GET", nil, pos_headers)
+                    if pos_opts then
+                        local launched = AsyncHttp.requestAsync(pos_opts, function(ok, code, body, err_msg)
+                            if ok then
+                                local decoded = decodeJsonSafe(body)
+                                local cached = decoded and ReflowSync.cachePositions(valid_id, decoded) or nil
+                                if cached then
+                                    sendR2Progression(cached)
+                                else
+                                    enqueueFallback(code, "Malformed R2 positions response")
+                                end
+                            else
+                                enqueueFallback(code, err_msg)
+                            end
+                        end)
+                        if launched then
+                            return true
+                        end
+                    end
                 end
             else
-                local get_opts = SyncQueue.buildApiRequestOpts(api, "/api/v1/books/" .. valid_id, "GET", nil)
-                if get_opts then
-                    local launched = AsyncHttp.requestAsync(get_opts, function(ok, code, body, err_msg)
-                        if ok then
-                            local server_book = decodeJsonSafe(body)
-                            if server_book then
-                                ReflowSync.cacheFromBook(server_book)
-                            end
-                            sendPatch(nil, server_book)
-                        else
-                            enqueueFallback(code, err_msg)
-                        end
-                    end)
-                    if launched then
+                local cached_kp = ReflowSync.getCachedPagesCount(valid_id)
+                if cached_kp then
+                    if sendPatch(cached_kp, nil) then
                         return true
+                    end
+                else
+                    local get_opts = SyncQueue.buildApiRequestOpts(api, "/api/v1/books/" .. valid_id, "GET", nil)
+                    if get_opts then
+                        local launched = AsyncHttp.requestAsync(get_opts, function(ok, code, body, err_msg)
+                            if ok then
+                                local server_book = decodeJsonSafe(body)
+                                if server_book then
+                                    ReflowSync.cacheFromBook(server_book)
+                                end
+                                sendPatch(nil, server_book)
+                            else
+                                enqueueFallback(code, err_msg)
+                            end
+                        end)
+                        if launched then
+                            return true
+                        end
                     end
                 end
             end
