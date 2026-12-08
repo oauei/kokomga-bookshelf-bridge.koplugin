@@ -950,12 +950,19 @@ local function hookOnReaderReady(proto)
             M.handleAutoRtlAdvanced(self_k.ui)
         end
 
-        local ok_h, Health = pcall(require, "lib/bridge_health")
-        if not isLifecycleCooldown() and not isNetworkOffline() and ok_h and Health and Health.isServerReachable and Health.isServerReachable() then
-            local ok_sq, SyncQueue = pcall(require, "lib/bridge_sync_queue")
-            if ok_sq and SyncQueue and SyncQueue.hasPending and SyncQueue.hasPending() then
-                pcall(SyncQueue.flush, self_k.api)
+        local function deferredFlushCheck()
+            local ok_h, Health = pcall(require, "lib/bridge_health")
+            if not isLifecycleCooldown() and not isNetworkOffline() and ok_h and Health and Health.isServerReachable and Health.isServerReachable() then
+                local ok_sq, SyncQueue = pcall(require, "lib/bridge_sync_queue")
+                if ok_sq and SyncQueue and SyncQueue.hasPending and SyncQueue.hasPending() then
+                    pcall(SyncQueue.flush, self_k.api)
+                end
             end
+        end
+        if UIManager and type(UIManager.scheduleIn) == "function" then
+            UIManager:scheduleIn(2.0, deferredFlushCheck)
+        else
+            deferredFlushCheck()
         end
 
         if not ok then
@@ -1248,6 +1255,51 @@ local function patchSyncTarget(sync_target)
         end
     end
 
+local _reflow_sync_mod = nil
+local function getReflowSync()
+    if _reflow_sync_mod ~= nil then return _reflow_sync_mod or nil end
+    local ok_rs, mod = pcall(require, "lib/bridge_reflow_sync")
+    if ok_rs and mod then
+        _reflow_sync_mod = mod
+        return mod
+    end
+    local info = debug and debug.getinfo and debug.getinfo(1, "S")
+    local base_dir = info and type(info.source) == "string" and info.source:match("^@(.+)/[^/]+$")
+    if base_dir then
+        local ok_df, df_mod = pcall(dofile, base_dir .. "/bridge_reflow_sync.lua")
+        if ok_df and df_mod then
+            _reflow_sync_mod = df_mod
+            return df_mod
+        end
+    end
+    _reflow_sync_mod = false
+    return nil
+end
+
+local function readDocPercentFinished(ui)
+    if not (ui and ui.doc_settings and ui.doc_settings.readSetting) then return nil end
+    local lpct = tonumber(ui.doc_settings:readSetting("percent_finished"))
+    if lpct and lpct == lpct and lpct >= 0 and lpct <= 1 then
+        return lpct
+    end
+    return nil
+end
+
+local function decodeJsonSafe(body)
+    if type(body) ~= "string" or body == "" then return nil end
+    local ok_j, json = pcall(require, "json")
+    if ok_j and json and type(json.decode) == "function" then
+        local ok_d, data = pcall(json.decode, body)
+        if ok_d and type(data) == "table" then return data end
+    end
+    local ok_rj, rapidjson = pcall(require, "rapidjson")
+    if ok_rj and rapidjson and type(rapidjson.decode) == "function" then
+        local ok_d, data = pcall(rapidjson.decode, body)
+        if ok_d and type(data) == "table" then return data end
+    end
+    return nil
+end
+
 local function enqueueDocumentProgress(self_s, ui, SyncQueue, reason_label)
     if not (ui and ui.document) then return false end
     local filepath = ui.document.file
@@ -1258,19 +1310,23 @@ local function enqueueDocumentProgress(self_s, ui, SyncQueue, reason_label)
     local total_pages = (ui.view and ui.view.state and ui.view.state.page_count)
         or safeDocPageCount(ui.document, current_page)
     local is_completed = (total_pages and total_pages > 0 and current_page >= total_pages)
+    local lpct = readDocPercentFinished(ui)
     if ui.doc_settings then
         local summary = ui.doc_settings:readSetting("summary")
         if summary and type(summary) == "table" and summary.status == "complete" then
             is_completed = true
         end
-        local lpct = tonumber(ui.doc_settings:readSetting("percent_finished"))
         if lpct and lpct >= 0.99 then
             is_completed = true
         end
     end
+    local ReflowSync = getReflowSync()
+    local is_reflowable = ReflowSync and ReflowSync.isReflowableDocument(filepath) or false
     SyncQueue.enqueue("progress", book_id, {
         page = current_page,
         total_pages = total_pages,
+        percent = lpct,
+        is_reflowable = is_reflowable,
         completed = is_completed,
         filepath = filepath,
     })
@@ -1279,41 +1335,96 @@ local function enqueueDocumentProgress(self_s, ui, SyncQueue, reason_label)
     return true
 end
 
-local function dispatchAsyncProgressPush(self_s, book_id, current_page, total_pages, SyncQueue, orig_push, is_quiet, force_completed, filepath)
+local function dispatchAsyncProgressPush(self_s, book_id, current_page, total_pages, SyncQueue, orig_push, is_quiet, force_completed, filepath, percent_finished, is_reflowable)
     local valid_id = validateKomgaId(book_id)
     local completed = (force_completed == true) or (total_pages and total_pages > 0 and current_page >= total_pages) or false
+    local ReflowSync = getReflowSync()
+    local reflow = (is_reflowable == true) or (ReflowSync and ReflowSync.isReflowableDocument(filepath)) or false
     local ok_ah, AsyncHttp = pcall(require, "lib/bridge_async_http")
     local api = self_s and self_s.plugin and self_s.plugin.api
     if valid_id and ok_ah and AsyncHttp and AsyncHttp.isAvailable and AsyncHttp.isAvailable()
             and SyncQueue.buildApiRequestOpts and api then
-        local req_opts = SyncQueue.buildApiRequestOpts(
-            api,
-            "/api/v1/books/" .. valid_id .. "/read-progress",
-            "PATCH",
-            { page = current_page, completed = completed }
-        )
-        if req_opts then
-            local launched = AsyncHttp.requestAsync(req_opts, function(ok, code, _, err_msg)
+        local function enqueueFallback(code, err_msg)
+            if Health and Health.reportFailure then
+                Health.reportFailure(err_msg)
+            end
+            SyncQueue.enqueue("progress", valid_id, {
+                page = current_page,
+                total_pages = total_pages,
+                percent = percent_finished,
+                is_reflowable = reflow,
+                completed = completed,
+                filepath = filepath,
+            })
+            logger.warn(string.format("[Bridge] Async pushProgress failed for %s (code=%s, err=%s); queued for retry",
+                tostring(valid_id), tostring(code), tostring(err_msg)))
+        end
+
+        local function sendPatch(komga_pages, server_book)
+            local payload
+            if ReflowSync and ReflowSync.buildPatchPayload then
+                payload = ReflowSync.buildPatchPayload({
+                    book_id = valid_id,
+                    current_page = current_page,
+                    total_pages = total_pages,
+                    percent_finished = percent_finished,
+                    completed = completed,
+                    is_reflowable = reflow,
+                    filepath = filepath,
+                    komga_pages = komga_pages,
+                    server_book = server_book,
+                })
+            elseif completed then
+                payload = { completed = true }
+            else
+                payload = { page = current_page, completed = false }
+            end
+            local req_opts = SyncQueue.buildApiRequestOpts(
+                api,
+                "/api/v1/books/" .. valid_id .. "/read-progress",
+                "PATCH",
+                payload
+            )
+            if not req_opts then return false end
+            return AsyncHttp.requestAsync(req_opts, function(ok, code, _, err_msg)
                 if ok then
                     Health.reportSuccess()
                     if SyncQueue.hasPending() then
                         SyncQueue.flush(api)
                     end
                 else
-                    if Health and Health.reportFailure then
-                        Health.reportFailure()
-                    end
-                    SyncQueue.enqueue("progress", valid_id, {
-                        page = current_page,
-                        total_pages = total_pages,
-                        completed = completed,
-                        filepath = filepath,
-                    })
-                    logger.warn(string.format("[Bridge] Async pushProgress failed for %s (code=%s, err=%s); queued for retry",
-                        tostring(valid_id), tostring(code), tostring(err_msg)))
+                    enqueueFallback(code, err_msg)
                 end
             end)
-            if launched then
+        end
+
+        if reflow and not completed and ReflowSync then
+            local cached_kp = ReflowSync.getCachedPagesCount(valid_id)
+            if cached_kp then
+                if sendPatch(cached_kp, nil) then
+                    return true
+                end
+            else
+                local get_opts = SyncQueue.buildApiRequestOpts(api, "/api/v1/books/" .. valid_id, "GET", nil)
+                if get_opts then
+                    local launched = AsyncHttp.requestAsync(get_opts, function(ok, code, body, err_msg)
+                        if ok then
+                            local server_book = decodeJsonSafe(body)
+                            if server_book then
+                                ReflowSync.cacheFromBook(server_book)
+                            end
+                            sendPatch(nil, server_book)
+                        else
+                            enqueueFallback(code, err_msg)
+                        end
+                    end)
+                    if launched then
+                        return true
+                    end
+                end
+            end
+        else
+            if sendPatch(nil, nil) then
                 return true
             end
         end
@@ -1446,8 +1557,12 @@ end
                 local current_page = ui.view and ui.view.state and ui.view.state.page or 1
                 local total_pages = (ui.view and ui.view.state and ui.view.state.page_count)
                     or safeDocPageCount(ui.document, current_page)
+                local lpct = readDocPercentFinished(ui)
+                local ReflowSync = getReflowSync()
+                local is_reflowable = ReflowSync and ReflowSync.isReflowableDocument(filepath) or false
                 return dispatchAsyncProgressPush(self_s, book_id, current_page, total_pages, SyncQueue,
-                    function() return orig_push_doc(self_s, ui, is_quiet, ensure_networking) end, is_quiet, is_finished, filepath)
+                    function() return orig_push_doc(self_s, ui, is_quiet, ensure_networking) end,
+                    is_quiet, is_finished, filepath, lpct, is_reflowable)
             end
 
             return orig_push_doc(self_s, ui, is_quiet, ensure_networking)
@@ -1478,6 +1593,187 @@ end
             end
 
             return dispatchAsyncProgressPush(self_s, book_id, current_page, total_pages, SyncQueue, orig_push, is_quiet, false, nil)
+        end
+    end
+
+    -- 7b. pullProgress (non-blocking async pull on book open + percentage-scaled sync for reflowable documents)
+    if sync_target.pullProgress then
+        local orig_pull = sync_target.pullProgress
+        sync_target.pullProgress = function(self_s, ui, is_manual, ensure_networking)
+            local filepath = ui and ui.document and ui.document.file
+            local ReflowSync = getReflowSync()
+            local is_reflowable = (filepath and ReflowSync and ReflowSync.isReflowableDocument(filepath)) or false
+            if not (self_s.plugin and self_s.plugin.settings and self_s.plugin.settings.use_komga_sync) then
+                return false
+            end
+            local api = self_s.plugin.api
+            if not (api and filepath) then
+                return orig_pull(self_s, ui, is_manual, ensure_networking)
+            end
+
+            local book_id = self_s.getOrMatchBook and self_s:getOrMatchBook(filepath)
+            local i18n_t = (self_s.plugin.i18n and self_s.plugin.i18n.T) or function(fmt, a, b)
+                return tostring(fmt):gsub("%%1", tostring(a or "")):gsub("%%2", tostring(b or ""))
+            end
+            local i18n_ = (self_s.plugin.i18n and self_s.plugin.i18n._) or _
+            if not book_id then
+                if is_manual and self_s.plugin.notify then
+                    self_s.plugin:notify(i18n_("Click 'Match' first."), "error")
+                end
+                return false
+            end
+
+            local function applyPulledBook(book, b_err)
+                -- Ignore stale async response if user already switched/closed the document
+                if not (ui and ui.document and ui.document.file == filepath) then
+                    return true
+                end
+                if type(book) ~= "table" then
+                    if is_manual and self_s.plugin.notify then
+                        self_s.plugin:notify(i18n_t(i18n_("Failed to pull progress - %1"), tostring(b_err)), "error")
+                    end
+                    return false
+                end
+                local komga_pages = ReflowSync and ReflowSync.cacheFromBook(book) or nil
+                local progress = type(book.readProgress) == "table" and book.readProgress or nil
+                if not progress or (not progress.page and progress.completed ~= true) then
+                    return true
+                end
+
+                local current_page = ui.view and ui.view.state and ui.view.state.page or 1
+                local total_pages = (ui.view and ui.view.state and ui.view.state.page_count)
+                    or safeDocPageCount(ui.document, current_page)
+                local remote_page = tonumber(progress.page)
+                local remote_completed = (progress.completed == true)
+                local target_page
+
+                if is_reflowable and ReflowSync then
+                    local lpct = readDocPercentFinished(ui)
+                    local local_completed = (total_pages > 0 and current_page >= total_pages)
+                        or (lpct ~= nil and lpct >= 0.99)
+                    if ui.doc_settings then
+                        local summary = ui.doc_settings:readSetting("summary")
+                        if type(summary) == "table" and summary.status == "complete" then
+                            local_completed = true
+                        end
+                    end
+                    if ReflowSync.isInSync(remote_page, remote_completed, komga_pages, current_page, total_pages, lpct, local_completed) then
+                        if is_manual and self_s.plugin.notify then
+                            self_s.plugin:notify(i18n_("Already at server progress"), "info")
+                        end
+                        return true
+                    end
+                    target_page = ReflowSync.scaleFromKomgaPage(remote_page, komga_pages, total_pages, remote_completed)
+                else
+                    target_page = remote_page or (remote_completed and total_pages) or current_page
+                end
+
+                if target_page == current_page then
+                    if is_manual and self_s.plugin.notify then
+                        self_s.plugin:notify(i18n_("Already at server progress"), "info")
+                    end
+                    return true
+                end
+
+                local ok_pl, PluginLoader = pcall(require, "pluginloader")
+                local kosync = ok_pl and PluginLoader and PluginLoader.getPluginInstance and PluginLoader:getPluginInstance("kosync")
+                local strategy, text
+                if target_page > current_page then
+                    strategy = (kosync and kosync.settings and kosync.settings.sync_forward) or 1
+                    if is_reflowable then
+                        local pct_label = math.floor(((target_page / math.max(1, total_pages)) * 100) + 0.5)
+                        text = i18n_t(i18n_("Server is ahead (%1%, Page %2). Jump?"), pct_label, target_page)
+                    else
+                        text = i18n_t(i18n_("Server is ahead (Page %1). Jump?"), target_page)
+                    end
+                else
+                    strategy = (kosync and kosync.settings and kosync.settings.sync_backward) or 1
+                    if is_reflowable then
+                        local pct_label = math.floor(((target_page / math.max(1, total_pages)) * 100) + 0.5)
+                        text = i18n_t(i18n_("Server is behind (%1%, Page %2). Jump?"), pct_label, target_page)
+                    else
+                        text = i18n_t(i18n_("Server is behind (Page %1). Jump?"), target_page)
+                    end
+                end
+
+                if strategy == 1 then
+                    local ConfirmBox = require("ui/widget/confirmbox")
+                    local Event = require("ui/event")
+                    UIManager:show(ConfirmBox:new{
+                        text = text,
+                        ok_callback = function()
+                            UIManager:broadcastEvent(Event:new("GotoPage", target_page))
+                        end,
+                    })
+                elseif strategy == 2 then
+                    local Event = require("ui/event")
+                    UIManager:broadcastEvent(Event:new("GotoPage", target_page))
+                    if is_manual and self_s.plugin.notify then
+                        self_s.plugin:notify(i18n_t(i18n_("Jumped to Page %1"), target_page), "info")
+                    end
+                end
+                return true
+            end
+
+            local function do_pull()
+                local valid_id = validateKomgaId(book_id)
+                if not valid_id then return false end
+
+                -- Automatic book-open pull: run non-blocking via AsyncHttp so we never
+                -- freeze the UI thread while input is inhibited on book open.
+                if not is_manual then
+                    local ok_ah, AsyncHttp = pcall(require, "lib/bridge_async_http")
+                    local SyncQueue = require("lib/bridge_sync_queue")
+                    if ok_ah and AsyncHttp and AsyncHttp.isAvailable and AsyncHttp.isAvailable()
+                            and SyncQueue.buildApiRequestOpts then
+                        local req_opts = SyncQueue.buildApiRequestOpts(api, "/api/v1/books/" .. valid_id, "GET", nil)
+                        if req_opts then
+                            local function fireAsyncPull()
+                                if not (ui and ui.document and ui.document.file == filepath) then return end
+                                AsyncHttp.requestAsync(req_opts, function(ok, _code, body, err_msg)
+                                    if ok then
+                                        Health.reportSuccess()
+                                        local book = decodeJsonSafe(body)
+                                        applyPulledBook(book, nil)
+                                    else
+                                        logger.info("[Bridge] Async pullProgress failed for " .. tostring(valid_id) .. ": " .. tostring(err_msg))
+                                    end
+                                end)
+                            end
+                            -- Defer sh -c curl fork briefly so KOReader finishes restoring input first
+                            if UIManager and type(UIManager.scheduleIn) == "function" then
+                                UIManager:scheduleIn(0.3, fireAsyncPull)
+                            else
+                                fireAsyncPull()
+                            end
+                            return true
+                        end
+                    end
+                end
+
+                if not is_reflowable then
+                    return orig_pull(self_s, ui, is_manual, ensure_networking)
+                end
+
+                local reachable = Health.isServerReachable()
+                if not reachable then
+                    if is_manual and self_s.plugin.notify then
+                        self_s.plugin:notify(i18n_("Komga server is unreachable."), "error")
+                    end
+                    return false
+                end
+                local book, b_err = api:request("/api/v1/books/" .. valid_id)
+                return applyPulledBook(book, b_err)
+            end
+
+            local ok_nm, NetworkMgr = pcall(require, "ui/network/manager")
+            if ok_nm and NetworkMgr and NetworkMgr.isOnline and not NetworkMgr:isOnline() then
+                if is_manual and NetworkMgr.willRerunWhenOnline then
+                    NetworkMgr:willRerunWhenOnline(do_pull)
+                end
+                return false
+            end
+            return do_pull()
         end
     end
 

@@ -6,6 +6,18 @@
 local logger = require("logger")
 local os = require("os")
 
+local ok_rs, ReflowSync = pcall(require, "lib/bridge_reflow_sync")
+if not (ok_rs and ReflowSync) then
+    local info = debug and debug.getinfo and debug.getinfo(1, "S")
+    local base_dir = info and type(info.source) == "string" and info.source:match("^@(.+)/[^/]+$")
+    if base_dir then
+        local ok_df, mod = pcall(dofile, base_dir .. "/bridge_reflow_sync.lua")
+        if ok_df and mod then
+            ok_rs, ReflowSync = true, mod
+        end
+    end
+end
+
 local M = {
     _flushing = false,
     _flushing_started_at = nil,
@@ -119,15 +131,26 @@ function M.enqueue(action_type, book_id, data)
             new_page = existing.page
         end
 
+        local raw_pct = tonumber(data.percent)
+        local new_pct = (isFiniteNumber(raw_pct) and raw_pct >= 0 and raw_pct <= 1) and raw_pct
+            or (existing and existing.percent)
+        local fp = data.filepath or (existing and existing.filepath)
+        local new_reflowable = (data.is_reflowable == true)
+            or (existing and existing.is_reflowable == true)
+            or (ok_rs and ReflowSync and ReflowSync.isReflowableDocument(fp))
+            or false
+
         q[id] = {
             action = "progress",
             book_id = id,
             page = new_page,
             total_pages = new_total,
+            percent = new_pct,
+            is_reflowable = new_reflowable,
             completed = new_completed,
             timestamp = os.time(),
             title = data.title or (existing and existing.title),
-            filepath = data.filepath or (existing and existing.filepath),
+            filepath = fp,
         }
     end
 
@@ -258,6 +281,10 @@ function M.isServerFurther(server_book, queued_item)
         return false, "missing data"
     end
 
+    if ok_rs and ReflowSync and ReflowSync.cacheFromBook then
+        ReflowSync.cacheFromBook(server_book)
+    end
+
     local raw_prog = server_book.readProgress
     local s_prog = (type(raw_prog) == "table") and raw_prog or nil
     local s_completed = (s_prog and s_prog.completed == true)
@@ -286,9 +313,23 @@ function M.isServerFurther(server_book, queued_item)
         return false, "queue is completed, server is not"
     end
 
-    -- 3. In-progress page comparison
-    if s_page >= q_page and s_page > 0 then
-        return true, string.format("server page %d >= queue page %d", s_page, q_page)
+    -- 3. In-progress page comparison (scale reflowable books into Komga's pagesCount space)
+    local effective_q_page = q_page
+    local is_reflowable = (queued_item.is_reflowable == true)
+        or (ok_rs and ReflowSync and ReflowSync.isReflowableBook(server_book, queued_item.filepath))
+    if is_reflowable and ok_rs and ReflowSync then
+        local komga_pages = ReflowSync.extractPagesCount(server_book)
+        if komga_pages then
+            effective_q_page = ReflowSync.scaleToKomgaPage(
+                q_page,
+                queued_item.total_pages,
+                komga_pages,
+                queued_item.percent
+            )
+        end
+    end
+    if s_page >= effective_q_page and s_page > 0 then
+        return true, string.format("server page %d >= queue page %d", s_page, effective_q_page)
     end
 
     -- 4. Series frontier comparison (if book belongs to a series)
@@ -590,16 +631,33 @@ function M.flush(api, on_complete)
             end
         end
 
-        local function performPush()
+        local function performPush(server_book)
+            local payload
+            if item.action ~= "delete" then
+                if ok_rs and ReflowSync and ReflowSync.buildPatchPayload then
+                    payload = ReflowSync.buildPatchPayload({
+                        book_id = book_id,
+                        current_page = item.page,
+                        total_pages = item.total_pages,
+                        percent_finished = item.percent,
+                        completed = item.completed == true,
+                        is_reflowable = item.is_reflowable == true,
+                        filepath = item.filepath,
+                        server_book = server_book,
+                    })
+                elseif item.completed == true then
+                    payload = { completed = true }
+                else
+                    payload = { page = item.page, completed = false }
+                end
+            end
+
             if use_async_http then
                 local req_opts
                 if item.action == "delete" then
                     req_opts = buildApiRequestOpts(api, "/api/v1/books/" .. tostring(book_id) .. "/read-progress", "DELETE", nil)
                 else
-                    req_opts = buildApiRequestOpts(api, "/api/v1/books/" .. tostring(book_id) .. "/read-progress", "PATCH", {
-                        page = item.page,
-                        completed = item.completed or false,
-                    })
+                    req_opts = buildApiRequestOpts(api, "/api/v1/books/" .. tostring(book_id) .. "/read-progress", "PATCH", payload)
                 end
                 if req_opts then
                     AsyncHttp.requestAsync(req_opts, function(ok, code, _, err_msg)
@@ -620,8 +678,12 @@ function M.flush(api, on_complete)
             local success, err, is_unreachable
             if item.action == "delete" then
                 success, err, is_unreachable = api:request("/api/v1/books/" .. tostring(book_id) .. "/read-progress", "DELETE", nil, { timeout = 3, total_timeout = 5 })
+            elseif payload and payload.page == nil and type(api.request) == "function" then
+                success, err, is_unreachable = api:request("/api/v1/books/" .. tostring(book_id) .. "/read-progress", "PATCH", payload, { timeout = 3, total_timeout = 5 })
             else
-                success, err, is_unreachable = api:patch_read_progress(book_id, item.page, item.completed, { timeout = 3, total_timeout = 5 })
+                local push_page = (payload and payload.page) or item.page
+                local push_completed = (payload and payload.completed) or item.completed
+                success, err, is_unreachable = api:patch_read_progress(book_id, push_page, push_completed, { timeout = 3, total_timeout = 5 })
             end
             handlePushResult(success, err, is_unreachable, nil)
         end
@@ -641,6 +703,9 @@ function M.flush(api, on_complete)
 
             local server_further, reason = false, nil
             if server_book and type(server_book) == "table" then
+                if ok_rs and ReflowSync and ReflowSync.cacheFromBook then
+                    ReflowSync.cacheFromBook(server_book)
+                end
                 server_further, reason = M.isServerFurther(server_book, item)
             end
 
@@ -651,7 +716,7 @@ function M.flush(api, on_complete)
                 pruned_cnt = pruned_cnt + 1
                 scheduleNext()
             else
-                performPush()
+                performPush(server_book)
             end
         end
 

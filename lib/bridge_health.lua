@@ -255,23 +255,36 @@ function M.isServerReachable(url, force_probe)
                 M._async_probe_in_flight = true
                 local probe_gen = M._probe_gen
                 local probe_url = url:gsub("/+$", "") .. "/api/v1/books?size=1"
-                AsyncHttp.requestAsync({
-                    url = probe_url,
-                    method = "HEAD",
-                    connect_timeout = 1,
-                    max_time = 2,
-                    skip_health = true,
-                }, function(ok, code, _, err_msg)
-                    if M._probe_gen ~= probe_gen then return end
-                    M._async_probe_in_flight = false
-                    M._last_checked_at = os.time()
-                    local num_code = tonumber(code) or 0
-                    if ok or num_code == 401 or (num_code >= 200 and num_code < 400) then
-                        M.reportSuccess()
-                    else
-                        M.tripCircuitBreaker(err_msg or "Async probe failed")
+                local function launchProbe()
+                    if M._probe_gen ~= probe_gen then
+                        M._async_probe_in_flight = false
+                        return
                     end
-                end)
+                    AsyncHttp.requestAsync({
+                        url = probe_url,
+                        method = "HEAD",
+                        connect_timeout = 1,
+                        max_time = 2,
+                        skip_health = true,
+                    }, function(ok, code, _, err_msg)
+                        if M._probe_gen ~= probe_gen then return end
+                        M._async_probe_in_flight = false
+                        M._last_checked_at = os.time()
+                        local num_code = tonumber(code) or 0
+                        if ok or num_code == 401 or (num_code >= 200 and num_code < 400) then
+                            M.reportSuccess()
+                        else
+                            M.tripCircuitBreaker(err_msg or "Async probe failed")
+                        end
+                    end)
+                end
+                local ok_ui, UIManager = pcall(require, "ui/uimanager")
+                if not force_probe and ok_ui and UIManager and type(UIManager.scheduleIn) == "function" then
+                    -- Defer sh -c curl fork off hot lifecycle paths (e.g. onReaderReady)
+                    UIManager:scheduleIn(0.5, launchProbe)
+                else
+                    launchProbe()
+                end
             end
             return M._is_reachable, M._is_reachable and nil or "Server unreachable (cached)"
         end
