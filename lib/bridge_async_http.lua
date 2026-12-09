@@ -9,11 +9,15 @@ local M = {}
 
 local _curl_bin = nil
 local _curl_checked = false
+local _sh_bin = nil
+local _sh_checked = false
 local _seq = 0
 local _dl_seq = 0
 local _lfs = nil
 local _lfs_checked = false
 local _temp_dir = nil
+local _ffi_ready = nil
+local _ffi = nil
 
 local function getLfs()
     if _lfs_checked then return _lfs end
@@ -22,6 +26,83 @@ local function getLfs()
     if not ok_lfs then ok_lfs, mod = pcall(require, "lfs") end
     if ok_lfs and mod then _lfs = mod end
     return _lfs
+end
+
+local function getShellBin()
+    if _sh_checked then return _sh_bin end
+    _sh_checked = true
+    local lfs = getLfs()
+    local candidates = { "/system/bin/sh", "/bin/sh" }
+    if lfs and lfs.attributes then
+        for _, p in ipairs(candidates) do
+            if lfs.attributes(p, "mode") == "file" then
+                _sh_bin = p
+                return _sh_bin
+            end
+        end
+    end
+    return nil
+end
+
+local function ensureFfiPosix()
+    if _ffi_ready ~= nil then return _ffi_ready and _ffi or nil end
+    local ok_f, ffi = pcall(require, "ffi")
+    if not (ok_f and ffi and ffi.C and ffi.cdef and ffi.new) then
+        _ffi_ready = false
+        return nil
+    end
+    if not pcall(function() return ffi.C.execv end) then
+        pcall(ffi.cdef, "int execv(const char *path, char *const argv[]);")
+    end
+    if not pcall(function() return ffi.C._exit end) then
+        pcall(ffi.cdef, "void _exit(int status);")
+    end
+    if not pcall(function() return ffi.C.kill end) then
+        pcall(ffi.cdef, "int kill(int pid, int sig);")
+    end
+    if pcall(function() return ffi.C.execv end) and pcall(function() return ffi.C._exit end) then
+        _ffi = ffi
+        _ffi_ready = true
+        return _ffi
+    end
+    _ffi_ready = false
+    return nil
+end
+
+local function spawnBackgroundShell(subshell_body)
+    local ok_fu, ffiutil = pcall(require, "ffi/util")
+    local ffi = ok_fu and ffiutil and type(ffiutil.runInSubProcess) == "function" and ensureFfiPosix() or nil
+    local sh_bin = ffi and getShellBin() or nil
+    if ffi and sh_bin then
+        local sh_script = "exec </dev/null >/dev/null 2>&1; " .. subshell_body
+        local ok_sp, pid = pcall(ffiutil.runInSubProcess, function()
+            local argv = ffi.new("const char*[4]", { sh_bin, "-c", sh_script, nil })
+            ffi.C.execv(sh_bin, ffi.cast("char *const*", argv))
+            ffi.C._exit(127)
+        end, false, true)
+        if ok_sp and pid then
+            return true
+        end
+    end
+
+    -- Fallback: os.execute with exec redirect BEFORE forking `(...) &` so Android mksh
+    -- does not leak Java stdout/stderr pipe write-ends into the background subshell.
+    local cmd = string.format("exec </dev/null >/dev/null 2>&1; (%s) &", subshell_body)
+    local exec_res = os.execute(cmd)
+    if exec_res == false or (type(exec_res) == "number" and exec_res ~= 0) then
+        return false
+    end
+    return true
+end
+
+local function killPid(pid_num)
+    local ffi = ensureFfiPosix()
+    if ffi and pcall(function() return ffi.C.kill end) then
+        if pcall(ffi.C.kill, pid_num, 9) then
+            return
+        end
+    end
+    pcall(os.execute, "kill -9 " .. tostring(pid_num) .. " >/dev/null 2>&1")
 end
 
 local function getCurlBin()
@@ -210,15 +291,11 @@ function M.requestAsync(opts, callback)
         and ("rm -f " .. q_cfg .. " " .. shellQuote(body_in_path))
         or ("rm -f " .. q_cfg)
 
-    -- Redirect fd 0/1/2 via `exec` BEFORE forking `(...) &` so Android's mksh does not
-    -- save/leak the Java Process stdout/stderr pipe write-ends into the background subshell
-    -- (which otherwise makes android.execute block KOReader's UI thread until curl finishes).
-    local cmd = string.format(
-        'exec </dev/null >/dev/null 2>&1; (echo $$ > %s; hc=$(%s -K %s 2>/dev/null); rc=$?; printf "%%s\\nCURL_RC=%%d\\n" "$hc" "$rc" > %s; %s; mv %s %s) &',
+    local subshell_body = string.format(
+        'echo $$ > %s; hc=$(%s -K %s 2>/dev/null); rc=$?; printf "%%s\\nCURL_RC=%%d\\n" "$hc" "$rc" > %s; %s; mv %s %s',
         q_pid, q_curl, q_cfg, q_meta, bg_rm, q_meta, q_done
     )
-    local exec_res = os.execute(cmd)
-    if exec_res == false or (type(exec_res) == "number" and exec_res ~= 0) then
+    if not spawnBackgroundShell(subshell_body) then
         cleanup({ cfg_path, body_in_path, meta_path, done_path, pid_path })
         if callback then callback(false, 0, nil, "Failed to spawn curl") end
         return false
@@ -268,7 +345,7 @@ function M.requestAsync(opts, callback)
             local pid_str = readFile(pid_path)
             local pid_num = pid_str and tonumber(pid_str:match("(%d+)"))
             if pid_num and pid_num > 1 then
-                pcall(os.execute, "kill -9 " .. tostring(pid_num) .. " >/dev/null 2>&1")
+                killPid(pid_num)
             end
             cleanup(to_clean)
             if opts.output_path then pcall(os.remove, opts.output_path) end
