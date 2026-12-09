@@ -203,6 +203,20 @@ function M.patchNetworkMgrOnline()
     logger.info("[Bridge Health] Patched NetworkMgr:isOnline() to use fast local isConnected()")
 end
 
+function M.isReachableFast()
+    local ok_net, NetworkMgr = pcall(require, "ui/network/manager")
+    if ok_net and NetworkMgr then
+        if NetworkMgr.isConnected and not NetworkMgr:isConnected() then
+            return false, "Network offline"
+        end
+    end
+    local cb_active, reason = M.isCircuitBreakerActive()
+    if cb_active then
+        return false, "Circuit breaker active: " .. tostring(reason)
+    end
+    return M._is_reachable ~= false
+end
+
 function M.isServerReachable(url, force_probe)
     -- 1. Check if device has any network connection (avoid blocking DNS in NetworkMgr:isOnline)
     -- Never call NetworkMgr/JNI in a forked subprocess (Android ART aborts on AttachCurrentThread).
@@ -260,12 +274,18 @@ function M.isServerReachable(url, force_probe)
                         M._async_probe_in_flight = false
                         return
                     end
+                    -- If a real API request succeeded during the 0.5s deferral window, cancel the redundant HEAD probe
+                    if not force_probe and (os.time() - M._last_checked_at) < M.CACHE_VALID_SECONDS then
+                        M._async_probe_in_flight = false
+                        return
+                    end
                     AsyncHttp.requestAsync({
                         url = probe_url,
                         method = "HEAD",
                         connect_timeout = 1,
                         max_time = 2,
                         skip_health = true,
+                        expected_codes = { [401] = true },
                     }, function(ok, code, _, err_msg)
                         if M._probe_gen ~= probe_gen then return end
                         M._async_probe_in_flight = false

@@ -5,6 +5,13 @@ local logger = require("logger")
 
 local M = {}
 
+local MAX_PREFETCH_PER_CALL = 24
+
+local function isReaderActive()
+    local ok_r, ReaderUI = pcall(require, "apps/reader/readerui")
+    return ok_r and ReaderUI and ReaderUI.instance ~= nil
+end
+
 local function isValidId(id)
     if type(id) ~= "string" and type(id) ~= "number" then return false end
     local s = tostring(id)
@@ -32,6 +39,8 @@ local function patchPrefetchTarget(cache_tbl)
                 and ok_ui and UIManager and UIManager.scheduleIn) then
             return orig_prefetch(self_c, item_list, type_label)
         end
+
+        if isReaderActive() then return end
 
         local ok_h, Health = pcall(require, "lib/bridge_health")
         if ok_h and Health and Health.isCircuitBreakerActive and Health.isCircuitBreakerActive() then
@@ -66,6 +75,7 @@ local function patchPrefetchTarget(cache_tbl)
                         cache_key = cache_key,
                         dest_path = local_path,
                     }
+                    if #to_download >= MAX_PREFETCH_PER_CALL then break end
                 end
             end
         end
@@ -99,7 +109,7 @@ local function patchPrefetchTarget(cache_tbl)
         end
 
         local function stepNext()
-            if idx > #to_download then
+            if idx > #to_download or isReaderActive() then
                 flushSettings()
                 return
             end

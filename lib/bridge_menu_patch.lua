@@ -574,21 +574,20 @@ local function patchApiTable(target)
 end
 
 function M.patchKomgaApi()
-    pcall(require, "plugins/kokomga.koplugin/core/api")
-    pcall(require, "core/api")
+    local patched_any = false
 
-    -- 1. Scan package.loaded for any core/api module
+    -- 1. Scan package.loaded for any core/api module (avoid blind require/package.loadlib probes)
     for k, v in pairs(package.loaded) do
         if type(k) == "string" and k:find("core/api") and type(v) == "table" then
-            patchApiTable(v)
+            if patchApiTable(v) then patched_any = true end
         end
     end
 
     -- 2. Check live plugin instance and its metatable
     local komga = getKomgaPlugin()
     if komga and komga.api then
-        patchApiTable(komga.api)
-        patchApiTable(getmetatable(komga.api))
+        if patchApiTable(komga.api) then patched_any = true end
+        if patchApiTable(getmetatable(komga.api)) then patched_any = true end
     end
 
     -- 3. Hook KomgaPlugin.init and initAPI on prototype so subsequent instances/re-inits are automatically patched
@@ -620,7 +619,9 @@ function M.patchKomgaApi()
         end
     end
 
-    logger.info("[Bridge] Patched KomgaAPI:get_books_for_series to fix Spring Boot sort encoding")
+    if patched_any then
+        logger.info("[Bridge] Patched KomgaAPI:get_books_for_series to fix Spring Boot sort encoding")
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -1127,22 +1128,26 @@ local function patchSyncTarget(sync_target)
                 end)
             end
 
-            -- 2. Immediately enqueue completion in offline sync queue (never debounced)
-            local filepath = ui and ui.document and ui.document.file
-            local book_id = filepath and self_s.getOrMatchBook and self_s:getOrMatchBook(filepath)
-            if book_id then
-                local current_page = ui.view and ui.view.state and ui.view.state.page or 1
-                local total_pages = (ui.view and ui.view.state and ui.view.state.page_count)
-                    or safeDocPageCount(ui.document, current_page)
-                local SyncQueue = require("lib/bridge_sync_queue")
-                SyncQueue.enqueue("progress", book_id, {
-                    page = total_pages,
-                    total_pages = total_pages,
-                    completed = true,
-                    filepath = filepath,
-                })
-                logger.info(string.format("[Bridge] Immediate completion buffered for book %s (page %d/%d, completed=true)",
-                    tostring(book_id), total_pages, total_pages))
+            -- 2. Only enqueue completion directly to SyncQueue when offline/unreachable;
+            -- when online, orig_prompt -> pushProgressForDocument dispatches one async PATCH
+            -- (and falls back to SyncQueue.enqueue on failure), avoiding concurrent double-pushes.
+            if not reachable then
+                local filepath = ui and ui.document and ui.document.file
+                local book_id = filepath and self_s.getOrMatchBook and self_s:getOrMatchBook(filepath)
+                if book_id then
+                    local current_page = ui.view and ui.view.state and ui.view.state.page or 1
+                    local total_pages = (ui.view and ui.view.state and ui.view.state.page_count)
+                        or safeDocPageCount(ui.document, current_page)
+                    local SyncQueue = require("lib/bridge_sync_queue")
+                    SyncQueue.enqueue("progress", book_id, {
+                        page = total_pages,
+                        total_pages = total_pages,
+                        completed = true,
+                        filepath = filepath,
+                    })
+                    logger.info(string.format("[Bridge] Immediate completion buffered for book %s (page %d/%d, completed=true)",
+                        tostring(book_id), total_pages, total_pages))
+                end
             end
 
             -- 3. Offline handling: allow Kokomga to check book_index without hanging on network
@@ -1230,30 +1235,6 @@ local function patchSyncTarget(sync_target)
         end
     end
 
-    -- 5. downloadBook
-    if sync_target.downloadBook then
-        local orig_dl_book = sync_target.downloadBook
-        sync_target.downloadBook = function(self_s, book, series_title, on_success_callback, on_failure_callback)
-            local reachable = Health.isServerReachable()
-            if not reachable then
-                if self_s.plugin and self_s.plugin.notify then
-                    self_s.plugin:notify(_("Komga server is unreachable. Cannot download book."), "error")
-                end
-                if on_failure_callback then
-                    if UIManager and UIManager.nextTick then
-                        UIManager:nextTick(function()
-                            on_failure_callback("Komga server unreachable")
-                        end)
-                    else
-                        on_failure_callback("Komga server unreachable")
-                    end
-                end
-                return
-            end
-            return orig_dl_book(self_s, book, series_title, on_success_callback, on_failure_callback)
-        end
-    end
-
 local _reflow_sync_mod = nil
 local function getReflowSync()
     if _reflow_sync_mod ~= nil then return _reflow_sync_mod or nil end
@@ -1274,6 +1255,39 @@ local function getReflowSync()
     _reflow_sync_mod = false
     return nil
 end
+
+    -- 5. downloadBook
+    if sync_target.downloadBook then
+        local orig_dl_book = sync_target.downloadBook
+        sync_target.downloadBook = function(self_s, book, series_title, on_success_callback, on_failure_callback, quiet)
+            local reachable = Health.isServerReachable()
+            if not reachable then
+                if self_s.plugin and self_s.plugin.notify then
+                    self_s.plugin:notify(_("Komga server is unreachable. Cannot download book."), "error")
+                end
+                if on_failure_callback then
+                    if UIManager and UIManager.nextTick then
+                        UIManager:nextTick(function()
+                            on_failure_callback("Komga server unreachable")
+                        end)
+                    else
+                        on_failure_callback("Komga server unreachable")
+                    end
+                end
+                return
+            end
+            local wrapped_success = function(local_path, ...)
+                local ReflowSync = getReflowSync()
+                if ReflowSync and ReflowSync.seedDownloadProgress and local_path and book then
+                    pcall(ReflowSync.seedDownloadProgress, local_path, book)
+                end
+                if on_success_callback then
+                    return on_success_callback(local_path, ...)
+                end
+            end
+            return orig_dl_book(self_s, book, series_title, wrapped_success, on_failure_callback, quiet)
+        end
+    end
 
 local function readDocPercentFinished(ui)
     if not (ui and ui.doc_settings and ui.doc_settings.readSetting) then return nil end
@@ -1334,6 +1348,18 @@ local function enqueueDocumentProgress(self_s, ui, SyncQueue, reason_label)
     return true
 end
 
+local _recent_push_cache = {}
+
+local function isHealthReachableNoProbe()
+    if Health and Health.isReachableFast then
+        return Health.isReachableFast()
+    end
+    if Health and Health.isServerReachable then
+        return Health.isServerReachable()
+    end
+    return true
+end
+
 local function dispatchAsyncProgressPush(self_s, book_id, current_page, total_pages, SyncQueue, orig_push, is_quiet, force_completed, filepath, percent_finished, is_reflowable)
     local valid_id = validateKomgaId(book_id)
     local completed = (force_completed == true) or (total_pages and total_pages > 0 and current_page >= total_pages) or false
@@ -1343,7 +1369,25 @@ local function dispatchAsyncProgressPush(self_s, book_id, current_page, total_pa
     local api = self_s and self_s.plugin and self_s.plugin.api
     if valid_id and ok_ah and AsyncHttp and AsyncHttp.isAvailable and AsyncHttp.isAvailable()
             and SyncQueue.buildApiRequestOpts and api then
+        -- Deduplicate rapid identical progress/completion pushes (e.g. promptNextChapter + KOSync periodic + onCloseDocument)
+        local now = os.time()
+        local prev = _recent_push_cache[valid_id]
+        if prev then
+            local age = now - (prev.ts or 0)
+            if completed and prev.completed and age < 60 then
+                return true
+            end
+            if not completed and not prev.completed and prev.page == current_page and age < 15 then
+                return true
+            end
+        end
+        _recent_push_cache[valid_id] = { page = current_page, completed = completed, ts = now }
+        if self_s and self_s.plugin then
+            self_s.plugin.komga_pushed_page = current_page
+        end
+
         local function enqueueFallback(code, err_msg)
+            _recent_push_cache[valid_id] = nil
             if Health and Health.reportFailure then
                 Health.reportFailure(err_msg)
             end
@@ -1357,6 +1401,16 @@ local function dispatchAsyncProgressPush(self_s, book_id, current_page, total_pa
             })
             logger.warn(string.format("[Bridge] Async pushProgress failed for %s (code=%s, err=%s); queued for retry",
                 tostring(valid_id), tostring(code), tostring(err_msg)))
+        end
+
+        local function onPushSuccess()
+            Health.reportSuccess()
+            if SyncQueue.remove then
+                pcall(SyncQueue.remove, valid_id)
+            end
+            if SyncQueue.hasPending() then
+                SyncQueue.flush(api)
+            end
         end
 
         local function sendPatch(komga_pages, server_book)
@@ -1387,10 +1441,7 @@ local function dispatchAsyncProgressPush(self_s, book_id, current_page, total_pa
             if not req_opts then return false end
             return AsyncHttp.requestAsync(req_opts, function(ok, code, _, err_msg)
                 if ok then
-                    Health.reportSuccess()
-                    if SyncQueue.hasPending() then
-                        SyncQueue.flush(api)
-                    end
+                    onPushSuccess()
                 else
                     enqueueFallback(code, err_msg)
                 end
@@ -1597,18 +1648,13 @@ end
             local SyncQueue = require("lib/bridge_sync_queue")
             local is_offline = isNetworkOffline()
             local lifecycle_busy = isLifecycleCooldown()
-            local reachable = Health.isServerReachable()
+            local reachable = isHealthReachableNoProbe()
             local cb_active = (self_s.isCircuitBreakerActive and self_s:isCircuitBreakerActive())
 
             if lifecycle_busy or is_offline or not reachable or cb_active then
                 local why = lifecycle_busy and "Lifecycle cooldown" or "Offline/unreachable"
                 enqueueDocumentProgress(self_s, ui, SyncQueue, why)
                 return
-            end
-
-            -- Server is reachable: flush any pending offline queue items in background
-            if SyncQueue.hasPending() and self_s.plugin and self_s.plugin.api then
-                SyncQueue.flush(self_s.plugin.api)
             end
 
             local filepath = ui and ui.document and ui.document.file
@@ -1625,6 +1671,11 @@ end
                     is_quiet, is_finished, filepath, lpct, is_reflowable)
             end
 
+            -- No matched book_id for direct push: still flush any pending offline queue items
+            if SyncQueue.hasPending() and self_s.plugin and self_s.plugin.api then
+                SyncQueue.flush(self_s.plugin.api)
+            end
+
             return orig_push_doc(self_s, ui, is_quiet, ensure_networking)
         end
     end
@@ -1636,7 +1687,7 @@ end
             local SyncQueue = require("lib/bridge_sync_queue")
             local is_offline = isNetworkOffline()
             local lifecycle_busy = isLifecycleCooldown()
-            local reachable = Health.isServerReachable()
+            local reachable = isHealthReachableNoProbe()
             local cb_active = (self_s.isCircuitBreakerActive and self_s:isCircuitBreakerActive())
 
             if lifecycle_busy or is_offline or not reachable or cb_active then
@@ -1708,6 +1759,27 @@ end
                 local target_page
 
                 if is_reflowable and ReflowSync then
+                    -- One-shot guard for freshly download-seeded reflowable books:
+                    -- ReaderRolling:_gotoPercent uses doc_height (pixel scroll), so discrete page rounding
+                    -- can differ by +-1 from server_page. If the server has not moved since download,
+                    -- treat as in-sync without showing a false "Server is ahead" prompt.
+                    local seeded_page = ui.doc_settings and ui.doc_settings.readSetting
+                        and tonumber(ui.doc_settings:readSetting("bridge_seeded_server_page"))
+                    if seeded_page then
+                        if ui.doc_settings.saveSetting then
+                            ui.doc_settings:saveSetting("bridge_seeded_server_page", nil)
+                            if ui.doc_settings.flush then
+                                ui.doc_settings:flush()
+                            end
+                        end
+                        if not remote_completed and remote_page and math.floor(remote_page) == math.floor(seeded_page) then
+                            if is_manual and self_s.plugin.notify then
+                                self_s.plugin:notify(i18n_("Already at server progress"), "info")
+                            end
+                            return true
+                        end
+                    end
+
                     local lpct = readDocPercentFinished(ui)
                     local local_completed = (total_pages > 0 and current_page >= total_pages)
                         or (lpct ~= nil and lpct >= 0.99)
@@ -1998,8 +2070,6 @@ local function hookOnCloseDocument(target)
 end
 
 function M.patchKokomgaSync()
-    pcall(require, "plugins/kokomga.koplugin/core/sync")
-    pcall(require, "core/sync")
     for k, v in pairs(package.loaded) do
         if type(k) == "string" and k:find("core/sync") and type(v) == "table" then
             patchSyncTarget(v)

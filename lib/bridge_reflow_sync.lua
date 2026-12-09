@@ -433,4 +433,144 @@ function M.isInSync(remote_page, remote_completed, komga_pages, current_page, lo
     return local_mapped == math.floor(rp)
 end
 
+-- Seed KOReader's .sdr DocSettings reading position on Komga book download:
+--   * Partially read fixed-layout (CBZ/CBR/PDF) -> last_page + percent_finished + status="reading"
+--   * Partially read reflowable (EPUB/MOBI/etc.) -> last_percent (0..100 for ReaderRolling:_gotoPercent)
+--       + percent_finished (0..1) + status="reading" + one-shot bridge_seeded_server_page
+--   * Completed -> beginning of book (last_page=1 for fixed-layout, percent_finished=0, unread status)
+--   * Unread -> no-op
+--   * Existing local reading progress in .sdr -> preserved untouched
+function M.seedDownloadProgress(filepath, server_book, opts)
+    if type(filepath) ~= "string" or filepath == "" or type(server_book) ~= "table" then
+        return false, "invalid_args"
+    end
+
+    M.cacheFromBook(server_book)
+
+    local DocSettings = opts and opts.doc_settings_module
+    if not DocSettings then
+        local ok_ds, mod = pcall(require, "docsettings")
+        if not (ok_ds and mod and mod.open) then
+            return false, "no_docsettings"
+        end
+        DocSettings = mod
+    end
+
+    local ok_open, ds = pcall(DocSettings.open, DocSettings, filepath)
+    if not (ok_open and ds) then
+        return false, "open_failed"
+    end
+
+    -- Preserve guard: never overwrite existing local reading progress
+    local existing_xp = ds:readSetting("last_xpointer")
+    local existing_lp = ds:readSetting("last_percent")
+    local existing_page = tonumber(ds:readSetting("last_page"))
+    local existing_pf = tonumber(ds:readSetting("percent_finished"))
+    if existing_xp ~= nil
+        or existing_lp ~= nil
+        or (isFiniteNumber(existing_page) and existing_page > 1)
+        or (isFiniteNumber(existing_pf) and existing_pf > 0) then
+        return false, "existing_progress"
+    end
+
+    local rp = type(server_book.readProgress) == "table" and server_book.readProgress or nil
+    local completed = (rp and rp.completed == true)
+        or (server_book.is_completed == true)
+        or (server_book.status == "complete")
+        or (server_book.read_status == "complete")
+
+    local server_page = rp and tonumber(rp.page) or nil
+    if isFiniteNumber(server_page) and server_page >= 1 then
+        server_page = math.floor(server_page)
+    else
+        server_page = nil
+    end
+
+    local pages_count = M.extractPagesCount(server_book)
+    if not pages_count then
+        local raw_pages = tonumber(server_book.pages or server_book.page_count)
+        if isFiniteNumber(raw_pages) and raw_pages >= 1 then
+            pages_count = math.floor(raw_pages)
+        end
+    end
+
+    local fallback_pct = tonumber(server_book.percent_finished)
+    if not (isFiniteNumber(fallback_pct) and fallback_pct > 0) then
+        fallback_pct = nil
+    end
+
+    local is_reflowable = M.isReflowableBook(server_book, filepath)
+
+    if completed then
+        if not is_reflowable then
+            ds:saveSetting("last_page", 1)
+        end
+        ds:saveSetting("percent_finished", 0)
+        ds:saveSetting("bridge_seeded_server_page", nil)
+        local summary = ds:readSetting("summary")
+        if type(summary) == "table" and summary.status == "complete" then
+            summary.status = nil
+            ds:saveSetting("summary", summary)
+        end
+        ds:flush()
+        return true, "seeded_completed_beginning"
+    end
+
+    if not server_page and not (fallback_pct and fallback_pct < 1) then
+        return false, "unread"
+    end
+
+    if is_reflowable then
+        local pct
+        if server_page and pages_count and pages_count > 0 then
+            pct = server_page / pages_count
+        elseif fallback_pct then
+            pct = fallback_pct
+        else
+            return false, "unread"
+        end
+        if pct < 0.0001 then pct = 0.0001 end
+        if pct > 0.999 then pct = 0.999 end
+
+        -- ReaderRolling:_gotoPercent expects 0..100; DocSettings.percent_finished is 0..1
+        ds:saveSetting("last_percent", pct * 100)
+        ds:saveSetting("percent_finished", pct)
+        local summary = ds:readSetting("summary")
+        if type(summary) ~= "table" then summary = {} end
+        summary.status = "reading"
+        ds:saveSetting("summary", summary)
+        if server_page then
+            ds:saveSetting("bridge_seeded_server_page", server_page)
+        end
+        ds:flush()
+        return true, "seeded_reflow"
+    end
+
+    -- Fixed-layout (CBZ/CBR/PDF)
+    local target_page = server_page
+    if not target_page and fallback_pct and pages_count and pages_count > 0 then
+        target_page = math.floor(fallback_pct * pages_count + 0.5)
+    end
+    if not (isFiniteNumber(target_page) and target_page >= 1) then
+        return false, "unread"
+    end
+    target_page = math.floor(target_page)
+    if pages_count and pages_count > 1 and target_page >= pages_count then
+        target_page = pages_count - 1
+    end
+
+    local pct = (pages_count and pages_count > 0) and (target_page / pages_count) or (fallback_pct or 0)
+    if pct < 0 then pct = 0 end
+    if pct > 0.999 then pct = 0.999 end
+
+    ds:saveSetting("last_page", target_page)
+    ds:saveSetting("percent_finished", pct)
+    local summary = ds:readSetting("summary")
+    if type(summary) ~= "table" then summary = {} end
+    summary.status = "reading"
+    ds:saveSetting("summary", summary)
+    ds:flush()
+    return true, "seeded_fixed"
+end
+
 return M

@@ -10,14 +10,26 @@ local M = {}
 local _curl_bin = nil
 local _curl_checked = false
 local _seq = 0
+local _dl_seq = 0
+local _lfs = nil
+local _lfs_checked = false
+local _temp_dir = nil
+
+local function getLfs()
+    if _lfs_checked then return _lfs end
+    _lfs_checked = true
+    local ok_lfs, mod = pcall(require, "libs/libkoreader-lfs")
+    if not ok_lfs then ok_lfs, mod = pcall(require, "lfs") end
+    if ok_lfs and mod then _lfs = mod end
+    return _lfs
+end
 
 local function getCurlBin()
     if _curl_checked then return _curl_bin end
     _curl_checked = true
-    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
-    if not ok_lfs then ok_lfs, lfs = pcall(require, "lfs") end
+    local lfs = getLfs()
     local candidates = { "/system/bin/curl", "/usr/bin/curl", "/bin/curl" }
-    if ok_lfs and lfs and lfs.attributes then
+    if lfs and lfs.attributes then
         for _, p in ipairs(candidates) do
             if lfs.attributes(p, "mode") == "file" then
                 _curl_bin = p
@@ -52,12 +64,13 @@ end
 
 local function ensureTempDir()
     local dir = DataStorage:getDataDir() .. "/cache/bridge_async_http"
-    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
-    if not ok_lfs then ok_lfs, lfs = pcall(require, "lfs") end
-    if ok_lfs and lfs and lfs.mkdir then
+    if _temp_dir == dir then return dir end
+    local lfs = getLfs()
+    if lfs and lfs.mkdir then
         pcall(lfs.mkdir, DataStorage:getDataDir() .. "/cache")
         pcall(lfs.mkdir, dir)
     end
+    _temp_dir = dir
     return dir
 end
 
@@ -70,9 +83,8 @@ local function readFile(path)
 end
 
 local function fileExists(path)
-    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
-    if not ok_lfs then ok_lfs, lfs = pcall(require, "lfs") end
-    if ok_lfs and lfs and lfs.attributes then
+    local lfs = getLfs()
+    if lfs and lfs.attributes then
         return lfs.attributes(path, "mode") == "file"
     end
     local f = io.open(path, "rb")
@@ -146,8 +158,8 @@ function M.requestAsync(opts, callback)
         end
     end
 
-    local connect_timeout = tonumber(opts.connect_timeout) or 2
-    local max_time = tonumber(opts.max_time) or 5
+    local connect_timeout = tonumber(opts.connect_timeout) or 5
+    local max_time = tonumber(opts.max_time) or 15
     local method = string.upper(tostring(opts.method or "GET"))
 
     local cfg_lines = {
@@ -198,8 +210,11 @@ function M.requestAsync(opts, callback)
         and ("rm -f " .. q_cfg .. " " .. shellQuote(body_in_path))
         or ("rm -f " .. q_cfg)
 
+    -- Redirect fd 0/1/2 via `exec` BEFORE forking `(...) &` so Android's mksh does not
+    -- save/leak the Java Process stdout/stderr pipe write-ends into the background subshell
+    -- (which otherwise makes android.execute block KOReader's UI thread until curl finishes).
     local cmd = string.format(
-        '(echo $$ > %s; hc=$(%s -K %s 2>/dev/null); rc=$?; printf "%%s\\nCURL_RC=%%d\\n" "$hc" "$rc" > %s; %s; mv %s %s) >/dev/null 2>&1 &',
+        'exec </dev/null >/dev/null 2>&1; (echo $$ > %s; hc=$(%s -K %s 2>/dev/null); rc=$?; printf "%%s\\nCURL_RC=%%d\\n" "$hc" "$rc" > %s; %s; mv %s %s) &',
         q_pid, q_curl, q_cfg, q_meta, bg_rm, q_meta, q_done
     )
     local exec_res = os.execute(cmd)
@@ -226,6 +241,7 @@ function M.requestAsync(opts, callback)
                 resp_body = readFile(out_path)
             end
             cleanup(to_clean)
+            local expected = (curl_rc == 0) and type(opts.expected_codes) == "table" and opts.expected_codes[code] == true
             local ok = (curl_rc == 0) and (code >= 200 and code < 300)
             local err_msg = nil
             if not ok then
@@ -236,8 +252,10 @@ function M.requestAsync(opts, callback)
                 else
                     err_msg = (code == 0) and "Network timeout" or ("HTTP " .. tostring(code))
                 end
-                logger.warn(string.format("[BridgeAsyncHttp] request failed: method=%s code=%s curl_rc=%s err=%s",
-                    tostring(method), tostring(code), tostring(curl_rc), tostring(err_msg)))
+                if not expected then
+                    logger.warn(string.format("[BridgeAsyncHttp] request failed: method=%s code=%s curl_rc=%s err=%s",
+                        tostring(method), tostring(code), tostring(curl_rc), tostring(err_msg)))
+                end
             end
             if not opts.skip_health then
                 reportHealth(ok and code or (curl_rc ~= 0 and 0 or code), err_msg, health_opts)
@@ -279,8 +297,8 @@ function M.downloadAsync(opts, callback)
         return false
     end
 
-    _seq = _seq + 1
-    local unique_tmp = opts.tmp_path .. "." .. tostring(os.time()) .. "_" .. tostring(_seq) .. "_" .. tostring(math.random(1000, 9999))
+    _dl_seq = _dl_seq + 1
+    local unique_tmp = opts.tmp_path .. "." .. tostring(os.time()) .. "_" .. tostring(_dl_seq) .. "_" .. tostring(math.random(1000, 9999))
 
     return M.requestAsync({
         url = opts.url,

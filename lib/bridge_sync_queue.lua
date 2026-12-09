@@ -422,8 +422,8 @@ local function buildApiRequestOpts(api, path, method, body_table, extra_headers)
         method = method or "GET",
         headers = headers,
         body = body_str,
-        connect_timeout = 2,
-        max_time = 5,
+        connect_timeout = 5,
+        max_time = 15,
     }
 end
 M.buildApiRequestOpts = buildApiRequestOpts
