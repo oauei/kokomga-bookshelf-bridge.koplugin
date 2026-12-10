@@ -2132,6 +2132,16 @@ end
 local _pending_queue_flush_timer = nil
 local _startup_queue_flush_scheduled = false
 
+local function isReachableFastSafe()
+    if Health and Health.isReachableFast then
+        return Health.isReachableFast()
+    end
+    if Health and Health.isServerReachable then
+        return Health.isServerReachable()
+    end
+    return true
+end
+
 local function schedulePendingQueueFlush(delay_s)
     if not (UIManager and UIManager.scheduleIn) then return end
     if _pending_queue_flush_timer and UIManager.unschedule then
@@ -2141,7 +2151,7 @@ local function schedulePendingQueueFlush(delay_s)
     local cb
     cb = function()
         _pending_queue_flush_timer = nil
-        if isLifecycleCooldown() or isNetworkOffline() or not isHealthReachableNoProbe() then
+        if isLifecycleCooldown() or isNetworkOffline() or not isReachableFastSafe() then
             return
         end
         local ok_sq, SyncQueue = pcall(require, "lib/bridge_sync_queue")
@@ -2164,7 +2174,7 @@ function M.onSuspend()
         pcall(komga.sync.flushDebouncedProgress, komga.sync)
     end
     -- Durably persist active Komga book progress to SyncQueue before standby, and
-    -- fire a non-blocking async curl push when online so another device sees latest page immediately.
+    -- fire a non-blocking async push when online so another device sees latest page immediately.
     if komga and komga.sync then
         local ok_r, ReaderUI = pcall(require, "apps/reader/readerui")
         local ui = ok_r and ReaderUI and ReaderUI.instance or nil
@@ -2176,9 +2186,12 @@ function M.onSuspend()
                 local current_page = ui.view and ui.view.state and ui.view.state.page or 1
                 local total_pages = (ui.view and ui.view.state and ui.view.state.page_count)
                     or safeDocPageCount(ui.document, current_page)
-                local lpct = readDocPercentFinished(ui)
-                local ReflowSync = getReflowSync()
-                local is_reflowable = ReflowSync and ReflowSync.isReflowableDocument(filepath) or false
+                local raw_pct = ui.doc_settings and ui.doc_settings.readSetting
+                    and tonumber(ui.doc_settings:readSetting("percent_finished"))
+                local lpct = (raw_pct and raw_pct == raw_pct and raw_pct >= 0 and raw_pct <= 1) and raw_pct or nil
+                local ok_rs, ReflowSync = pcall(require, "lib/bridge_reflow_sync")
+                local is_reflowable = (ok_rs and ReflowSync and ReflowSync.isReflowableDocument
+                    and ReflowSync.isReflowableDocument(filepath)) or false
                 local completed = (total_pages > 0 and current_page >= total_pages) or (lpct ~= nil and lpct >= 0.99)
                 SyncQueue.enqueue("progress", book_id, {
                     page = current_page,
@@ -2189,11 +2202,11 @@ function M.onSuspend()
                     filepath = filepath,
                 })
                 local ok_ah, AsyncHttp = pcall(require, "lib/bridge_async_http")
-                if not isNetworkOffline() and isHealthReachableNoProbe()
+                if not isNetworkOffline() and isReachableFastSafe()
                     and ok_ah and AsyncHttp and AsyncHttp.isAvailable and AsyncHttp.isAvailable()
+                    and komga.sync.pushProgressForDocument
                 then
-                    pcall(dispatchAsyncProgressPush, komga.sync, book_id, current_page, total_pages, SyncQueue,
-                        function() return false end, true, completed, filepath, lpct, is_reflowable)
+                    pcall(komga.sync.pushProgressForDocument, komga.sync, ui, false, false)
                 end
             end
         end
