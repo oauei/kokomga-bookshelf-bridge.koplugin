@@ -1610,14 +1610,21 @@ end
 
             -- When reading normally (is_quiet == true), debounce progress push to avoid page turn latency.
             -- Completion events (is_finished == true) must NEVER be debounced.
-            if not is_finished and defer_enabled and is_quiet then
+            -- Enforce a 15s max-wait cap so fast continuous page-turning never starves sync.
+            local now_ts = os.time()
+            local max_wait_reached = (self_s._first_debounced_at ~= nil) and ((now_ts - self_s._first_debounced_at) >= 15)
+            if not is_finished and defer_enabled and is_quiet and not max_wait_reached then
                 unscheduleDebounce(self_s)
 
+                if not self_s._first_debounced_at then
+                    self_s._first_debounced_at = now_ts
+                end
                 self_s._pending_push_ui = ui
                 self_s._pending_ensure_networking = ensure_networking
 
                 self_s._debounced_progress_timer = function()
                     self_s._debounced_progress_timer = nil
+                    self_s._first_debounced_at = nil
                     if self_s._pending_push_ui then
                         local p_ui = self_s._pending_push_ui
                         local p_net = self_s._pending_ensure_networking
@@ -1642,6 +1649,7 @@ end
             end
 
             unscheduleDebounce(self_s)
+            self_s._first_debounced_at = nil
             self_s._pending_push_ui = nil
             self_s._pending_ensure_networking = nil
 
@@ -2121,10 +2129,74 @@ function M.patchKokomgaSync()
     end
 end
 
+local _pending_queue_flush_timer = nil
+local _startup_queue_flush_scheduled = false
+
+local function schedulePendingQueueFlush(delay_s)
+    if not (UIManager and UIManager.scheduleIn) then return end
+    if _pending_queue_flush_timer and UIManager.unschedule then
+        pcall(UIManager.unschedule, UIManager, _pending_queue_flush_timer)
+        _pending_queue_flush_timer = nil
+    end
+    local cb
+    cb = function()
+        _pending_queue_flush_timer = nil
+        if isLifecycleCooldown() or isNetworkOffline() or not isHealthReachableNoProbe() then
+            return
+        end
+        local ok_sq, SyncQueue = pcall(require, "lib/bridge_sync_queue")
+        if not (ok_sq and SyncQueue and SyncQueue.hasPending and SyncQueue.hasPending()) then
+            return
+        end
+        local komga = getKomgaPlugin()
+        if komga and komga.api then
+            logger.info("[Bridge] Auto-flushing pending SyncQueue items")
+            pcall(SyncQueue.flush, komga.api)
+        end
+    end
+    _pending_queue_flush_timer = cb
+    UIManager:scheduleIn(delay_s or 4, cb)
+end
+
 function M.onSuspend()
     local komga = getKomgaPlugin()
     if komga and komga.sync and komga.sync.flushDebouncedProgress then
         pcall(komga.sync.flushDebouncedProgress, komga.sync)
+    end
+    -- Durably persist active Komga book progress to SyncQueue before standby, and
+    -- fire a non-blocking async curl push when online so another device sees latest page immediately.
+    if komga and komga.sync then
+        local ok_r, ReaderUI = pcall(require, "apps/reader/readerui")
+        local ui = ok_r and ReaderUI and ReaderUI.instance or nil
+        local filepath = ui and ui.document and ui.document.file
+        local book_id = filepath and komga.sync.getOrMatchBook and komga.sync:getOrMatchBook(filepath)
+        if book_id then
+            local ok_sq, SyncQueue = pcall(require, "lib/bridge_sync_queue")
+            if ok_sq and SyncQueue then
+                local current_page = ui.view and ui.view.state and ui.view.state.page or 1
+                local total_pages = (ui.view and ui.view.state and ui.view.state.page_count)
+                    or safeDocPageCount(ui.document, current_page)
+                local lpct = readDocPercentFinished(ui)
+                local ReflowSync = getReflowSync()
+                local is_reflowable = ReflowSync and ReflowSync.isReflowableDocument(filepath) or false
+                local completed = (total_pages > 0 and current_page >= total_pages) or (lpct ~= nil and lpct >= 0.99)
+                SyncQueue.enqueue("progress", book_id, {
+                    page = current_page,
+                    total_pages = total_pages,
+                    percent = lpct,
+                    is_reflowable = is_reflowable,
+                    completed = completed,
+                    filepath = filepath,
+                })
+                local ok_ah, AsyncHttp = pcall(require, "lib/bridge_async_http")
+                if not isNetworkOffline() and isHealthReachableNoProbe()
+                    and ok_ah and AsyncHttp and AsyncHttp.isAvailable and AsyncHttp.isAvailable()
+                then
+                    pcall(dispatchAsyncProgressPush, komga.sync, book_id, current_page, total_pages, SyncQueue,
+                        function() return false end, true, completed, filepath, lpct, is_reflowable)
+                end
+            end
+        end
     end
     _suspend_in_progress = true
     _suspend_started_at = os.time()
@@ -2133,6 +2205,7 @@ end
 function M.onResume()
     _suspend_in_progress = false
     _resume_cooldown_until = os.time() + 3
+    schedulePendingQueueFlush(4)
 end
 
 function M.installAll(profiles_mod)
@@ -2145,6 +2218,10 @@ function M.installAll(profiles_mod)
     M.patchKomgaApi()
     M.patchKokomgaAutoRtl()
     M.patchKokomgaSync()
+    if not _startup_queue_flush_scheduled then
+        _startup_queue_flush_scheduled = true
+        schedulePendingQueueFlush(4)
+    end
     if UIManager and UIManager.nextTick then
         -- Re-run once after all plugins finish init so late-loaded plugins (kokomga, bookshelf, kosync) are hooked
         UIManager:nextTick(function()

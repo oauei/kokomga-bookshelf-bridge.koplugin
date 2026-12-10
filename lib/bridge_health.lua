@@ -214,7 +214,9 @@ function M.isReachableFast()
     if cb_active then
         return false, "Circuit breaker active: " .. tostring(reason)
     end
-    return M._is_reachable ~= false
+    -- Half-open after circuit breaker cooldown expires: allow the next real
+    -- async request to probe reachability instead of sticking false forever.
+    return true
 end
 
 function M.isServerReachable(url, force_probe)
@@ -282,8 +284,8 @@ function M.isServerReachable(url, force_probe)
                     AsyncHttp.requestAsync({
                         url = probe_url,
                         method = "HEAD",
-                        connect_timeout = 1,
-                        max_time = 2,
+                        connect_timeout = 3,
+                        max_time = 5,
                         skip_health = true,
                         expected_codes = { [401] = true },
                     }, function(ok, code, _, err_msg)
