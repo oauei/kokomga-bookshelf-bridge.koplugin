@@ -455,10 +455,21 @@ local function invalidateActiveQueueAndRepo()
         end
     end
 
+    -- Do not broadcast BookshelfRefreshLibrary while ReaderUI is active: rebuilding the
+    -- hidden Bookshelf mid-reading triggers a spurious ~1.3s fetch and UI refresh over the page.
+    local ok_r, ReaderUI = pcall(require, "apps/reader/readerui")
+    if ok_r and ReaderUI and ReaderUI.instance ~= nil then
+        return
+    end
+
     local ok_ui, UIManager = pcall(require, "ui/uimanager")
     local ok_ev, Event = pcall(require, "ui/event")
     if ok_ui and ok_ev and UIManager and Event and UIManager.nextTick and UIManager.broadcastEvent then
         UIManager:nextTick(function()
+            local ok_r2, ReaderUI2 = pcall(require, "apps/reader/readerui")
+            if ok_r2 and ReaderUI2 and ReaderUI2.instance ~= nil then
+                return
+            end
             UIManager:broadcastEvent(Event:new("BookshelfRefreshLibrary"))
         end)
     end
