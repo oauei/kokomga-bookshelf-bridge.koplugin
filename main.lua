@@ -16,6 +16,59 @@ local BridgePlugin = WidgetContainer:extend{
     is_doc_only = false,
 }
 
+local _deferred_fm_refresh = false
+local _fm_refresh_flush_timer = nil
+
+local function isReaderActive()
+    local ok_r, ReaderUI = pcall(require, "apps/reader/readerui")
+    return ok_r and ReaderUI and ReaderUI.instance ~= nil
+end
+
+local function cancelDeferredFmRefreshTimer()
+    if _fm_refresh_flush_timer then
+        local ok_ui, UIManager = pcall(require, "ui/uimanager")
+        if ok_ui and UIManager and UIManager.unschedule then
+            pcall(UIManager.unschedule, UIManager, _fm_refresh_flush_timer)
+        end
+        _fm_refresh_flush_timer = nil
+    end
+end
+
+local function installFileManagerRefreshGuard()
+    local ok_fm, FileManager = pcall(require, "apps/filemanager/filemanager")
+    if not (ok_fm and type(FileManager) == "table" and type(FileManager.onRefresh) == "function") then
+        return
+    end
+    if FileManager._bridge_onRefresh_patched then
+        return
+    end
+    local orig_onRefresh = FileManager.onRefresh
+    FileManager._bridge_onRefresh_patched = true
+    FileManager.onRefresh = function(self_fm, ...)
+        if isReaderActive() then
+            _deferred_fm_refresh = true
+            logger.info("[Bridge] Deferred FileManager:onRefresh() while ReaderUI is active")
+            return true
+        end
+        _deferred_fm_refresh = false
+        return orig_onRefresh(self_fm, ...)
+    end
+end
+
+local function flushDeferredFmRefresh()
+    if not _deferred_fm_refresh or isReaderActive() then
+        return false
+    end
+    local ok_fm, FileManager = pcall(require, "apps/filemanager/filemanager")
+    if ok_fm and FileManager and FileManager.instance and type(FileManager.instance.onRefresh) == "function" then
+        _deferred_fm_refresh = false
+        logger.info("[Bridge] Flushing deferred FileManager:onRefresh() after reader closed")
+        pcall(FileManager.instance.onRefresh, FileManager.instance)
+        return true
+    end
+    return false
+end
+
 function BridgePlugin:init()
     BridgePlugin.instance = self
 
@@ -34,7 +87,10 @@ function BridgePlugin:init()
     -- 3. Install menu patches across Bookshelf and Kokomga
     MenuPatch.installAll(Profiles)
 
-    -- 4. Register global dispatcher action
+    -- 4. Defer hidden FileManager:onRefresh() calls while ReaderUI is active
+    installFileManagerRefreshGuard()
+
+    -- 5. Register global dispatcher action
     local ok_disp, Dispatcher = pcall(require, "dispatcher")
     if ok_disp and Dispatcher and Dispatcher.registerAction then
         pcall(Dispatcher.registerAction, Dispatcher, "komga_switch_network", {
@@ -52,6 +108,8 @@ function BridgePlugin:onKomgaSwitchNetwork()
 end
 
 function BridgePlugin:onReaderReady()
+    cancelDeferredFmRefreshTimer()
+    installFileManagerRefreshGuard()
     MenuPatch.patchKokomgaMenu(Profiles)
     MenuPatch.patchKomgaApi()
     MenuPatch.patchKokomgaAutoRtl()
@@ -62,6 +120,19 @@ function BridgePlugin:onCloseDocument()
     local komga = MenuPatch.getKomgaPlugin and MenuPatch.getKomgaPlugin()
     if komga and komga.sync and komga.sync.flushDebouncedProgress then
         pcall(komga.sync.flushDebouncedProgress, komga.sync)
+    end
+    if _deferred_fm_refresh then
+        cancelDeferredFmRefreshTimer()
+        local ok_ui, UIManager = pcall(require, "ui/uimanager")
+        if ok_ui and UIManager and UIManager.scheduleIn then
+            _fm_refresh_flush_timer = function()
+                _fm_refresh_flush_timer = nil
+                flushDeferredFmRefresh()
+            end
+            UIManager:scheduleIn(1.0, _fm_refresh_flush_timer)
+        else
+            flushDeferredFmRefresh()
+        end
     end
 end
 
