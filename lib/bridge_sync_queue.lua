@@ -455,10 +455,42 @@ local function invalidateActiveQueueAndRepo()
         end
     end
 
-    -- Do not broadcast BookshelfRefreshLibrary while ReaderUI is active: rebuilding the
+    -- Do not broadcast BookshelfRefreshLibrary while ReaderUI is active on top: rebuilding the
     -- hidden Bookshelf mid-reading triggers a spurious ~1.3s fetch and UI refresh over the page.
-    local ok_r, ReaderUI = pcall(require, "apps/reader/readerui")
-    if ok_r and ReaderUI and ReaderUI.instance ~= nil then
+    local function isReaderOnTop()
+        local ok_r, ReaderUI = pcall(require, "apps/reader/readerui")
+        if not (ok_r and ReaderUI and ReaderUI.instance ~= nil) then
+            return false
+        end
+        local ok_p, Park = pcall(require, "lib/bookshelf_reader_park")
+        if ok_p and Park and type(Park.isParked) == "function" then
+            local ok_pk, parked = pcall(Park.isParked)
+            if ok_pk and parked then
+                return false
+            end
+        end
+        local ok_ui, UIManager = pcall(require, "ui/uimanager")
+        local stack = ok_ui and UIManager and UIManager._window_stack
+        if type(stack) == "table" and #stack > 0 then
+            local reader_idx, shelf_idx = nil, nil
+            for i = 1, #stack do
+                local entry = stack[i]
+                local w = (type(entry) == "table" and entry.widget) or entry
+                if type(w) == "table" then
+                    if w == ReaderUI.instance or w.name == "ReaderUI" then
+                        reader_idx = i
+                    elseif w.name == "BookshelfWidget" or w._bookshelf_widget or w._is_bookshelf_widget then
+                        shelf_idx = i
+                    end
+                end
+            end
+            if shelf_idx and (not reader_idx or shelf_idx > reader_idx) then
+                return false
+            end
+        end
+        return true
+    end
+    if isReaderOnTop() then
         return
     end
 
@@ -466,8 +498,7 @@ local function invalidateActiveQueueAndRepo()
     local ok_ev, Event = pcall(require, "ui/event")
     if ok_ui and ok_ev and UIManager and Event and UIManager.nextTick and UIManager.broadcastEvent then
         UIManager:nextTick(function()
-            local ok_r2, ReaderUI2 = pcall(require, "apps/reader/readerui")
-            if ok_r2 and ReaderUI2 and ReaderUI2.instance ~= nil then
+            if isReaderOnTop() then
                 return
             end
             UIManager:broadcastEvent(Event:new("BookshelfRefreshLibrary"))
